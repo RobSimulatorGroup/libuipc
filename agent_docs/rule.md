@@ -19,7 +19,8 @@ record it here in the same commit.**
 3. **Minimal diffs**: make the smallest change that achieves the goal;
    reuse the project's existing algorithm/utility code instead of
    introducing parallel implementations; no opportunistic refactors,
-   renames, or cleanups outside the task's scope.
+   renames, or cleanups outside the task's scope. Discard broad changes whose
+   demonstrated benefit does not justify their scope.
 4. **Keep agent_docs current in the same change.** Any update that changes
    structure, workflow, conventions, build, or behavior must update the
    matching doc (and `handoff.md` / `09-known-issues-and-roadmap.md` when
@@ -64,6 +65,19 @@ record it here in the same commit.**
    not re-introduce it (or similar compiler-cache layers) without an
    explicit request.
 
+- **Preserve the existing pyuipc uninstall-first policy.** The early removal
+  of the old installed package in the build/package workflow is intentional
+  and explicitly required by the owner. Do not classify that ordering as a
+  defect or remove/postpone the step without a new owner request. This policy
+  is separate from checking that staging cleanup cannot delete source files.
+  (Confirmed 2026-09-16.)
+
+- **Keep automatic Python dependency setup for direct CMake builds.** Reuse
+  importable modules and install missing ones with the selected interpreter's
+  pip. Do not replace this convenience with unconditional check-only behavior.
+  Scikit-build-managed builds use declared build requirements; callers using
+  --no-build-isolation provide those requirements themselves. (Confirmed 2026-09-16.)
+
 - **Use only the embedded C++ METIS target.** Mesh partitioning must use
   `src/geometry/metis/` through `uipc_metis`; do not restore separate
   `external/METIS` or `external/GKlib` source trees or targets. Keep the CMake
@@ -79,6 +93,14 @@ record it here in the same commit.**
   because optimization did not succeed. (Set and clarified 2026-09-05.)
 
 ## CUDA backend
+
+- **Keep community performance standards independent of a particular computer
+  or GPU model.** Version portable workloads and metrics, offer small/standard/
+  stress sizes, and record hardware as measurement metadata. Compare revisions
+  on the same machine and configuration; any regression allowance belongs to
+  that runner. Retain device-specific historical data as labeled experiments,
+  never as project-wide requirements or universal time limits. (Set 2026-10-24;
+  implementation requested 2026-10-28.)
 
 9. **Raw kernels only**: business GPU code is written as named
    `__global__` functions with `<<<>>>` launches — no lambda kernels, no
@@ -131,10 +153,50 @@ record it here in the same commit.**
     concurrency/synchronization defect (for example, lost contributions, data
     races, missing synchronization, out-of-bounds access or uninitialized reads).
     Do not add sorting, fixed-order reductions or serialization merely to obtain
-    bitwise reproducibility without an explicit requirement. (Set and clarified
-    2026-09-11.)
+    bitwise reproducibility without an explicit requirement. For a suspected
+    race, trace how the competing accesses affect the solver's decisions or
+    outputs. Identify a concrete correctness or performance consequence from
+    code analysis or a reproducer before changing the hot path or treating the
+    finding as a merge blocker. (Set 2026-09-11 and refined 2026-11-25.)
+
+## Constitution differentiation
+
+- A new constitution must deliver its energy, state gradient, and state
+  Hessian together with the corresponding differentiable implementation.
+  List the physical parameters and reference geometry it differentiates.
+  Derive parameter products from the implemented forward equations, and
+  accumulate them through the existing coupled frame adjoint.
+- A history-dependent constitution must also record the state used by the
+  converged forward equations and differentiate its state update across
+  frames. A forward Hessian or a parameter binding alone is not adjoint
+  support. Add local derivative checks and at least one end-to-end
+  finite-difference test on converged forward trajectories before declaring
+  support.
+- CUDA initialization must reject unsupported selected `diff/` bindings.
+  Keep the model-specific support rules in `src/backends/cuda/diff_sim/`
+  aligned with the derivative implementation. A valid binding with no
+  selected components or a legitimate zero gradient must not be rejected.
 
 ## Task-scoped (recorded for context, not general policy)
+
+- 2026-11-29 local differentiable port: build an incremental, testable
+  history on `diff-port-incremental` from upstream main. Do not merge the
+  differentiable fork or push any branch, tag, PR, or examples; the owner
+  will publish the result. Use the fork as a comparison, not an accuracy
+    oracle. Keep ordinary forward execution independent of tape recording.
+    For the Baraff-Witkin membrane use the differentiable fork's first-edge
+    rest coordinates in both directions, without a legacy-frame switch.
+
+- 2026-10-03 audit follow-up: prioritize the fourth proposed stage, a matching
+  source/runtime performance baseline followed by measured optimizations. Defer
+  the first three audit-remediation stages; do not fold their correctness,
+  interface, or Blender changes into this performance task. (Set 2026-10-03.)
+
+- PR #494 integration: preserve the contributor's original commits through
+  merge commits in our repository, append our scoped adjustments, then merge
+  into main after validation. Do not modify the contributor's fork. Retain
+  dependency declarations and shared stub generation; defer the added XMake
+  editable route and custom backend shim. (Set 2026-09-16.)
 
 - 2026-09-11 project review: inspect implementation, frontend design, public APIs
   and documentation; update the documentation and record findings, but do not
@@ -154,6 +216,21 @@ record it here in the same commit.**
   Poisson value when loading old scenes; changing one channel must not change
   either of the others. Keep the existing full-thickness `2r` material formulas.
   (Set 2026-09-10.)
+
+- 2026-10-19 material calibration: correct the Discrete Shells formula-derived
+  hinge coefficient to `kappa=D/2=E*(2r)^3/[24*(1-nu^2)]`, retaining full thickness
+  `h=2r` and the raw-coefficient overload. This supersedes the earlier denominator
+  12 convention for cloth bending. Audit Stable Neo-Hookean parameter settings
+  after the bending correction.
+  Follow-up: correct SNK1's conversion to match physical input moduli, then
+  inspect the full cloth bending energy, reference geometry and solver scaling.
+
+- 2026-10-20 directional cloth: preserve the existing Baraff-Witkin APIs and add
+  independent a/b stretch coefficients through separate ElasticModuli2D inputs,
+  keeping shear independent. Missing b overrides retain shared legacy behavior;
+  reapplying an old API restores shared stretch. Add a corresponding cloth
+  example under libuipc-samples/examples. These E/nu inputs retain the existing
+  coefficient convention without adding physical Poisson coupling.
 
 - During the Stiff-GIPC performance-alignment work: "when a design choice
   is uncertain, follow Stiff-GIPC's algorithm design" — that applied to

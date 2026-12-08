@@ -175,6 +175,7 @@ Returns:
             [](SubsceneTabular& self) -> SubsceneModelCollection
             { return self.subscene_models(); },
             py::return_value_policy::move,
+            KeepAliveOnReturn(),
             R"(Get the subscene model collection.
 Returns:
     SubsceneModelCollection: Collection of subscene models.)");

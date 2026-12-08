@@ -24,6 +24,13 @@ cmake --preset ci-release && cmake --build --preset ci-release -j8
 
 **Output directories**: Windows `<build>/<config>/bin` (runtime+library) and `.../lib`; Linux `<build>/<CMAKE_BUILD_TYPE>/bin|lib`. Aggregate target `uipc::uipc` (= core+geometry+constitution+io+sanity_check).
 
+Python module setup has two entry points. Direct CMake builds automatically
+install missing modules into the selected interpreter, but do not invoke pip
+when the requested module is already importable. Scikit-build-managed builds
+check the dependencies declared by the root pyproject; when build isolation is
+disabled, install those requirements first. The original uninstall-first
+package staging policy is unchanged. See [the environment guide](../docs/build_install/dev_in_uv.md).
+
 ## XMake (Alternative)
 
 ```bash
@@ -41,6 +48,10 @@ disables `build.ccache`. The pybind post-build step copies the package,
 extension, and colocated runtime libraries synchronously before packaging
 begins.
 
+CMake and XMake packaging share `scripts/pyuipc_stubgen.py`; the complete stub
+tree is generated at the package root. No new XMake editable install option or
+custom Python build backend is supported by the scoped PR #494 integration.
+
 The CUDA backend has one runtime library and eight logical source components
 (seven primary domains plus optional legacy collision). CMake owns the
 inventory in `src/backends/cuda/components.cmake` and realizes it as OBJECT
@@ -56,6 +67,10 @@ reach the host linker but not device-link. On Windows that produces unresolved
 the unresolved references and defer the failure to load time. Keep the direct
 source attachment, `-rdc=true`, project `src/` include, and final-target backend
 definitions together. The repository contract guards this boundary.
+
+`FrameHistory` uses a host `std::vector` for frame offsets and counts.
+CUDA 12.8 with MSVC 14.44 fails to instantiate the PMR allocator for this
+table. The recorded state and the live snapshot are both CUDA device buffers.
 
 ## Test System
 
@@ -118,11 +133,14 @@ metadata and `Engine("none")` smoke test.
 benchmark registry. `scripts/run_benchmark.py` validates declared sample/assets,
 canonicalizes tuning environment variables, and launches the implementation in
 the tracked `libuipc-samples` submodule without copying it. The canonical suite
-is `rigid-wrecking-balls` (sample 6), `stiff-gipc-case2` (88), `mas-bunny` (89),
-and `cube-wall-cloth` (93):
+offers small `anisotropic-cloth-small` (sample 53), standard
+`rigid-wrecking-balls` (6) / `mas-bunny` (89), and stress
+`stiff-gipc-case2` (88) / `cube-wall-cloth` (93) workloads:
 
 ```bash
 python scripts/run_benchmark.py list
+python scripts/run_benchmark.py validate
+python scripts/run_benchmark.py run anisotropic-cloth-small
 python scripts/run_benchmark.py run rigid-wrecking-balls --quick
 python scripts/run_benchmark.py run stiff-gipc-case2 --quick
 python scripts/run_benchmark.py run stiff-gipc-case2 --frames 250
@@ -137,14 +155,28 @@ total-device memory peak, duration, return code, and the raw log under
 `output/benchmark-runs/`. `--dry-run` resolves the contract without launching.
 Canonical throughput runs keep `UIPC_BENCHMARK_TIMERS=0`; use a separate
 `--env UIPC_BENCHMARK_TIMERS=1` run for synchronized stage timing because Timer
-instrumentation changes wall time. Performance thresholds belong in compatible
-`uipc.profile` baseline/check artifacts, never in portable correctness tests.
+instrumentation changes wall time. Compare repeated runs on the same machine
+and configuration. The separate `uipc.profile` baseline/check tools consume
+their own result format; registry JSON follows the public benchmark guide's
+comparison protocol. Neither defines universal hardware or speed requirements.
+
+The runner also records pre/post runtime fingerprints (selected Python package,
+build metadata, Python source hashes, colocated native-library SHA-256 values)
+and declared input-file hashes outside the timed interval. Inspect both
+`provenance.*Unchanged` flags; the source checkout's commit alone does not prove
+the installed backend revision. `--samples-directory output/<clean-worktree>`
+selects an isolated in-repository samples worktree and records its own revision,
+without resetting the user's submodule edits. See the public benchmark guide
+for the worktree command and interpretation limits.
 
 **Typical sim_case flow** (e.g. `0_abd_gravity.cpp`, `14_fem_3d_ground_contact.cpp`, `37_abd_revolute_joint.cpp`): `Engine{"cuda"}` → configure `Scene::default_config()` (gravity/contact/friction/line_search) → build geometry + `apply_to` constitution → `world.init(scene)` → loop `advance/retrieve` + `SceneIO::write_surface` to export obj each frame. `0_abd_gravity` uses two SECTIONs to compare `ipc` and `al-ipc`.
 
 ## CI / Release
 
-- `.github/workflows/`: `cmake.yml` (push/PR/manual builds on Win/Ubuntu + CUDA 12.8, followed by the CTest `fast` suite), `xmake.yml` (the same triggers and direct execution of `common`, `core`, and `geometry`), `clang-format.yml` (format check for C++ files changed in a PR, clang-format 18), `repository-contracts.yml` (zero-byte source, constitution C++/Python parity, binding-registration, immutable-action checks, and the complete `scripts/tests/test_*.py` unittest suite), `python-wheels.yml` (cibuildwheel cross-platform PyPI wheels, Win/Linux, Python 3.10–3.14, built with CUDA 12.8, plus a native-binary audit that forbids dynamic CUDA Toolkit libraries), `docs.yml`, `hotfix_publish.yml`. Repository-contract checkout intentionally does not materialize large submodules: manifest tests validate declarations in that job, while `run_benchmark.py` validates actual sample assets before execution.
+`uipc/common/flag.h` supports both the vcpkg magic_enum 0.9.7 layout and the
+standalone `magic_enum_bitwise.hpp` introduced in 0.10.0, used by XMake.
+
+- `.github/workflows/`: `cmake.yml` (push/PR/manual builds on Win/Ubuntu + CUDA 12.8, followed by the CTest `fast` suite), `xmake.yml` (the same triggers and direct execution of `common`, `core`, and `geometry`), `clang-format.yml` (format check for C++ files changed in a PR, clang-format 18), `repository-contracts.yml` (zero-byte source, constitution C++/Python parity, binding-registration, immutable-action checks, and the complete `scripts/tests/test_*.py` unittest suite), `python-wheels.yml` (cibuildwheel cross-platform PyPI wheels, Win/Linux, Python 3.10–3.14, built with CUDA 12.8, plus a native-binary audit that forbids dynamic CUDA Toolkit libraries), `docs.yml`, `hotfix_publish.yml`. Repository Contracts shallow-initializes only the pinned `libuipc-samples` submodule and runs `run_benchmark.py validate` against its actual inputs without requiring a GPU.
 - `.github/PULL_REQUEST_TEMPLATE.md`: PR review checklist (fast-fail, C++ style, GPU, constitution, build/binding, tests), originating from the review-pr skill.
 - docker: `artifacts/` provides compose services such as dev-cmake-cu128/cu130 and dev-xmake.
 - For the version tag and release workflow, see `.cursor/skills/push-tag/SKILL.md`.
@@ -161,14 +193,23 @@ that the CUDA backend has no dynamic Toolkit dependency. Neither proves
 driver/GPU execution. That needs a GPU runner/doctor probe before a release can
 be described as CUDA-validated.
 
+The Linux wheel `CIBW_BEFORE_ALL` installs OS build tools with CUDA repositories
+disabled for each `yum` invocation; the pinned image already contains the
+Toolkit. Each attempt clears cached metadata and forces a refresh. Installation
+is tried at most three times, waiting 10 and 20 seconds between attempts.
+AlmaLinux repositories remain enabled, and exhausted retries fail the job before
+vcpkg or project compilation. Repository configuration files and CUDA build
+settings are not changed by this retry loop.
+
 Pull requests that only change `docs/`, `agent_docs/`, README/license prose,
 editor metadata, xmake files, or the independent CMake/docs/xmake workflows are
 excluded from `python-wheels.yml`. The native CMake and xmake workflows also
 ignore `agent_docs/`-only changes. Push, release, and manual publication behavior
 is unchanged: release events still build and validate the full wheel matrix.
 
-`hotfix_publish.yml` is a manual artifact-reuse path and depends on the selected
-workflow artifacts still being retained.
+`hotfix_publish.yml` retries the failed jobs of the specified release run.
+GitHub retains the original event, commit, publication environment and wheel
+verification steps. Successful build jobs' artifacts must still be available.
 
 Docs have three entry points: `python scripts/build_docs.py -o site` and
 `mkdocs serve -f mkdocs-with-api.yaml` include generated API pages, while
@@ -231,10 +272,19 @@ clang-format-18 lives in `output/venv_clangfmt/`.
 
 ## Development Conventions Summary (from .cursor/)
 
+`agent_docs/rule.md` takes precedence over workflow defaults in `.cursor/`.
+The skills use the current `../<skill>/SKILL.md` link layout. Keep their
+CUDA, branch/commit, build and test instructions consistent with this guide;
+historical MUDA launch/diagnostic APIs are not supported.
+
 **C++ style** (`.cursor/rules/cpp-format.mdc`, aligned with the root `.clang-format`):
 4-space indent, 80 columns, Allman braces, left-aligned pointers (`int* p`), no space in `if(cond)`, indented inner scope of `namespace uipc::module {}`, one parameter per line (no bin-packing), no include sorting, `#pragma once`.
 
 **Formatting gate**: CI runs `clang-format-18 --dry-run --Werror` on the C++ files changed by a PR. Before committing C++ changes, run `python scripts/format_changed.py` (in-place format, same file selection as CI) or `--check` to verify. Formatter resolution: `$CLANG_FORMAT` → `clang-format-18` → `clang-format` → repo-local `output/venv_clangfmt/Scripts/clang-format.exe` (18.1.8). Use an 18.x formatter — other majors can disagree with CI.
+
+The formatter helper selects committed changes with `<base>...HEAD`
+(default base `origin/main`); format newly edited, uncommitted C++ files
+explicitly with the same 18.x formatter before staging.
 
 **Code guidelines** (review-pr checklist):
 - Use `UIPC_ASSERT` for internal invariants and `UIPC_ASSERT_THROW` for user input (fast-fail).

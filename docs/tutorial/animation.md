@@ -214,7 +214,10 @@ Voila! The cube is walking on the ground!
   <figcaption>Successive poses produced by the rotating-motor animation callback.</figcaption>
 </figure>
 
-`Libuipc` also provide `LinearMotor` for you to control the translation of an affine body by specifying the translation axis and speed.
+`LinearMotor` controls translation along the specified material-space axis.
+For both motors, an instance with current transform $T$ receives a target
+$T\,\Delta T$, where $\Delta T$ is the local translation or rotation for the step.
+A rotation about the local origin preserves the translation column of $T$.
 
 When you ask the name of them:
 
@@ -243,7 +246,7 @@ They are both `SoftTransformConstraint`. Because, `LinearMotor` and `RotatingMot
 
 === "Python"
 
-    source: [walking_cube](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/2_walking_cube/main.py)
+    source: [walking_cube](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/forward/2_walking_cube/main.py)
 
 
 ## Periodically Pressed Tetrahedron
@@ -382,4 +385,4 @@ Here we go!
 
 === "Python"
 
-    source: [periodically_pressed_tetrahedron](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/3_periodically_pressed_tetrahedron/main.py)
+    source: [periodically_pressed_tetrahedron](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/forward/3_periodically_pressed_tetrahedron/main.py)

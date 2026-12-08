@@ -24,9 +24,9 @@ Query with `find<T>()` and handle absence unless the feature is a hard requireme
 Availability depends on the loaded backend and on which SimSystems survived
 dependency building. Samples:
 
-- `libuipc-samples/examples/20_contact_system_feature/`
-- `libuipc-samples/examples/31_state_accessor_feature/`
-- `libuipc-samples/examples/40_distance_diagnoser/`
+- `libuipc-samples/examples/forward/20_contact_system_feature/`
+- `libuipc-samples/examples/forward/31_state_accessor_feature/`
+- `libuipc-samples/examples/forward/41_distance_diagnoser/`
 
 ## Sanity Checker Module
 
@@ -48,17 +48,15 @@ in-frame collision response. Sources/tests:
 
 ## Differentiable Simulation
 
-The public scaffolding is real but the feature is still experimental:
+The CUDA backend records converged BDF1 frames and computes first-order loss
+gradients for [supported physical inputs](../docs/specification/differentiable_parameters.md).
+Bind inputs through the mutable `scene.diff_sim()` before world initialization.
+After a successful checkpoint recovery, record a new trajectory from frame zero
+before requesting a trajectory gradient.
 
-- `include/uipc/diff_sim/` defines parameters and feature interfaces;
-- `Scene::diff_sim()` (non-const) turns `diff_sim/enable` on;
-- parameter collections support scalar/vector/matrix connections, build, and
-  broadcast;
-- successful `World::recover` broadcasts registered parameters;
-- CUDA-side management lives in `src/backends/cuda/diff_sim/`.
-
-The user docs still label DiffSim “Coming Soon”. Do not promise a stable end-to-end
-workflow or compatibility until a working public example and release test exist.
+The [installation check](../docs/build_install/differentiable.md) exercises
+the backward solve through either NumPy or PyTorch. For implementation and
+regression work, start with the [port and validation guide](diff-port-incremental.md).
 
 ## Optional USD and VDB Modules
 
@@ -73,8 +71,10 @@ The native Python module always creates a `usd` submodule object, but USD classe
 are populated only in a USD-enabled build. Therefore “`uipc.usd` imports” is not
 evidence that USD functionality was compiled.
 
-XMake does not currently expose equivalent USD/VDB targets. Treat edits to these
-modules as build-parity work, not as an isolated source change.
+XMake exposes matching `usd` / `vdb` options (both default off), building
+`uipc_usd` / `uipc_vdb` from `src/usd/xmake.lua` and `src/vdb/xmake.lua`.
+Keep both build descriptions synchronized; optional-module runtime coverage
+remains limited as recorded in the dated project audit.
 
 ## Python Enhancement Layer
 
@@ -84,7 +84,7 @@ The native extension is only part of `python/src/uipc/`. The pure-Python layer a
 |---|---|---|
 | visualization | `gui.py` | polyscope-based; this is the supported GUI after removal of the C++ GUI |
 | profiling | `profile/`, including `nsight.py` | benchmark helpers and Nsight integration |
-| CLI | `cli/` | benchmark, mesh doctor, and UID info commands |
+| CLI | `cli/` | benchmark, config-schema, compatibility doctor, mesh doctor, and UID info commands |
 | adapters | `adapter/torch`, `adapter/warp` | optional external frameworks, not base wheel dependencies |
 | assets | `assets/` | downloads/builds scenes from Hugging Face |
 | statistics/development | `stats.py`, `dev/` | some reporting paths use matplotlib |
@@ -100,42 +100,44 @@ Packaging/helper invariants verified in the current tree:
 - `assets.show(..., gui=False)` remains a continuous runner with no built-in
   frame cap.
 
-Base functionality is covered by 19 `test_*.py` files containing 75 top-level
-test functions.
+Pytest defaults to portable tests (`not example and not cuda`). Select GPU
+and interactive coverage explicitly; source-function counts do not describe
+parametrized runtime coverage. See the dated inventory in doc 14.
 
 ## Sample Repository as Executable API Evidence
 
-`libuipc-samples/` is a tracked git submodule, not an untracked sibling. At the
-audited revision it contains 53 directories under `examples/`. Numbering is
-historical: it is non-contiguous and `40_abd_four_box_revolute_chain` and
-`40_distance_diagnoser` intentionally share the numeric prefix. Use names and
-paths, not numeric uniqueness, in automation or documentation.
+`libuipc-samples/` is a tracked Git submodule. The 54 forward examples
+numbered 0 through 53 live under `examples/forward/`; the 20 differentiable
+examples live under `examples/backward/` and have separate mesh assets.
+The benchmark registry uses the full forward paths. Previous forward IDs
+84–95 map to 42–53, and the distance diagnosis example is 41.
 
-Representative map:
+Representative forward examples:
 
 | Need to understand | Start with |
 |---|---|
 | installation/backend smoke | `0_check_libuipc`, `1_hello_libuipc` |
-| animated FEM constraint | `3_periodically_pressed_tetrahedron`, `92_twisting_bar` |
+| animated FEM constraint | `3_periodically_pressed_tetrahedron`, `50_twisting_bar` |
 | affine rigid bodies and contact | `6_wrecking_balls`, `10_ramp_sliding` |
-| pure cloth | `11_bunny_cloth`, `34_cloth_stack`, `91_pinned_cloth` |
-| volumetric FEM | `3_periodically_pressed_tetrahedron`, `89_mas_bunny` |
+| pure cloth | `11_bunny_cloth`, `34_cloth_stack`, `49_pinned_cloth` |
+| independent directional cloth stiffness | `53_anisotropic_cloth` (procedural biaxial comparison, GUI/headless validation) |
+| volumetric FEM | `3_periodically_pressed_tetrahedron`, `47_mas_bunny` |
 | rods/codimension-one bending | `23_kirchoff_rod_bending` |
-| mixed ABD + FEM/cloth | `90_abd_fem_cube_stack`, `93_cube_wall_cloth` |
+| mixed ABD + FEM/cloth | `48_abd_fem_cube_stack`, `51_cube_wall_cloth` |
 | scene save/load | `14_load_scene` |
 | incremental scene commits | `15_scene_commit` (read doc 11 baseline/lifecycle contract first) |
 | geometry operations | `16_geometry_operation`, `27_compute_mesh_d_hat` |
 | joints/articulation | `17_affine_body_revolute_joint`, `18_pendulum_joint`, `33_external_articulation_constraint`, `38_*`, `39_*` |
 | contact pair materials | `14_load_scene` |
 | subscene collision filtering | `29_subscene` |
-| backend features/interoperability | `20_contact_system_feature`, `21_interop`, `31_state_accessor_feature`, `40_distance_diagnoser` |
-| URDF robot | `87_robot_hand` (manual posing), `94_robot_hand_grasp_apple` (scripted, four-finger physical pick/place) |
-| advanced solver config/performance alignment | `28_advanced_scene_config`, `88_stiff_gipc_benchmark`, `89`–`93` |
+| backend features/interoperability | `20_contact_system_feature`, `21_interop`, `31_state_accessor_feature`, `41_distance_diagnoser` |
+| URDF robot | `45_robot_hand` (manual posing), `52_robot_hand_grasp_apple` (scripted, four-finger physical pick/place) |
+| advanced solver config/performance alignment | `28_advanced_scene_config`, `46_stiff_gipc_benchmark`, `47`–`51` |
 
 Samples often include polyscope GUI loops. For CI or agent experiments, prefer a
 headless branch with a finite frame count, `advance/retrieve` pairing, and one
-small numerical assertion. Examples 6 and 88–94 already demonstrate this pattern.
-The root `benchmarks/manifest.json` promotes examples 6, 88, 89, and 93 as the
+small numerical assertion. Examples 6 and 46–52 already demonstrate this pattern.
+The root `benchmarks/manifest.json` promotes examples 6, 46, 47, 51, and 53 as the
 canonical cross-domain performance suite. Run them through
 `scripts/run_benchmark.py` so the sample submodule revision, canonical
 environment, full frame distribution, backend iteration counts, physical
@@ -237,8 +239,8 @@ TestPyPI matrix + exact-version install gate -> official PyPI publication
 official PyPI matrix + exact-version install verification
 ```
 
-The manual `hotfix_publish.yml` path downloads wheel artifacts from a chosen run
-and publishes them to PyPI, so it depends on those artifacts still being retained.
+Manual hotfix dispatch takes a failed wheel release run ID and reruns its
+failed jobs through the same release workflow and PyPI verification gates.
 `scripts/smoke_test_wheel.py` is deliberately safe on hosted runners without a GPU:
 it validates the imported version, packaged native directory, and
 `Engine("none", workspace)`. This catches broken installation/layout and basic

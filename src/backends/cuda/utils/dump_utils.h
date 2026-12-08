@@ -4,7 +4,10 @@
 #include <uipc/common/vector.h>
 #include <fmt/printf.h>
 #include <uipc/common/log.h>
+#include <cstdint>
 #include <fstream>
+#include <limits>
+#include <optional>
 
 namespace uipc::backend::cuda
 {
@@ -43,7 +46,8 @@ class BufferDump
     {
         std::size_t size_bytes = buffer.size() * sizeof(T);
         byte_buffer.resize(size_bytes);
-        std::memcpy(byte_buffer.data(), buffer.data(), size_bytes);
+        if(size_bytes)
+            std::memcpy(byte_buffer.data(), buffer.data(), size_bytes);
         cache_valid = true;
         return dump_(path);
     };
@@ -85,7 +89,25 @@ class BufferDump
      * 
      * @return true for success, false for failure
      */
-    bool load(std::string_view path) { return load_(path); }
+    template <typename T>
+    bool load(std::string_view path, const cuda_tool::DeviceBuffer<T>& expected)
+    {
+        return load_(path, sizeof(T), expected.size());
+    }
+
+    // Preserve the upstream typed variable-length checkpoint API.
+    template <typename T>
+    bool load(std::string_view path)
+    {
+        return load_records<T>(path);
+    }
+
+    // Contact candidate counts can change between frames.
+    template <typename T>
+    bool load_records(std::string_view path)
+    {
+        return load_(path, sizeof(T), std::nullopt);
+    }
 
     /**
      * @brief Apply the cached data to device buffer
@@ -108,7 +130,8 @@ class BufferDump
     void apply_to(vector<T>& buffer)
     {
         buffer.resize(byte_buffer.size() / sizeof(T));
-        std::memcpy(buffer.data(), byte_buffer.data(), byte_buffer.size());
+        if(!byte_buffer.empty())
+            std::memcpy(buffer.data(), byte_buffer.data(), byte_buffer.size());
     }
 
   private:
@@ -133,48 +156,59 @@ class BufferDump
         ofs.write((char*)&size_bytes, sizeof(size_bytes));
 
         // 16: Write buffer
-        ofs.write((char*)byte_buffer.data(), size_bytes);
+        if(size_bytes)
+            ofs.write((char*)byte_buffer.data(), size_bytes);
 
         ofs.close();
-        return true;
+        return static_cast<bool>(ofs);
     }
 
-    bool load_(std::string_view path)
+    bool load_(std::string_view path, size_t stride, std::optional<size_t> expected_count)
     {
         if(path.starts_with("memory://"))
-            return cache_valid;
-
-        std::ifstream ifs(std::string{path}, std::ios::binary);
-        if(!ifs.is_open())
         {
-            logger::warn("Failed to open file {} when loading buffer", path);
-            return false;
+            if(!cache_valid)
+                return false;
+            const std::size_t size_bytes = byte_buffer.size();
+            if(size_bytes % stride != 0
+               || (expected_count && size_bytes / stride != *expected_count))
+                return false;
+            return true;
         }
 
-        // 0: Read magic number
-        std::size_t magic;
-        ifs.read((char*)&magic, sizeof(magic));
-        if(magic != magic_number)
+        std::ifstream file{std::string{path}, std::ios::binary | std::ios::ate};
+        if(!file)
         {
-            logger::warn("Magic number mismatch when loading buffer, invalid dump.");
+            logger::warn("Failed to open {} for checkpoint recovery", path);
             return false;
         }
-
-        // 8: Read size of buffer
-        std::size_t size_bytes;
-        ifs.read((char*)&size_bytes, sizeof(size_bytes));
-
-        // 16: Read buffer
+        const std::streamoff length = file.tellg();
+        file.seekg(0);
+        std::size_t              magic = 0, size_bytes = 0;
+        constexpr std::streamoff header_bytes = 2 * sizeof(std::size_t);
+        if(length < header_bytes
+           || !file.read(reinterpret_cast<char*>(&magic), sizeof(magic))
+           || !file.read(reinterpret_cast<char*>(&size_bytes), sizeof(size_bytes))
+           || magic != magic_number
+           || static_cast<std::uintmax_t>(length - header_bytes) != size_bytes
+           || size_bytes % stride != 0
+           || (expected_count && size_bytes / stride != *expected_count)
+           || size_bytes > byte_buffer.max_size()
+           || size_bytes > static_cast<std::uintmax_t>(
+                  std::numeric_limits<std::streamsize>::max()))
+        {
+            logger::warn("Invalid checkpoint header or payload size in {}", path);
+            return false;
+        }
         byte_buffer.resize(size_bytes);
-        ifs.read((char*)byte_buffer.data(), size_bytes);
-
-        if(!ifs)
+        if(size_bytes
+           && !file.read(reinterpret_cast<char*>(byte_buffer.data()),
+                         static_cast<std::streamsize>(size_bytes)))
         {
             cache_valid = false;
+            logger::warn("Incomplete checkpoint payload in {}", path);
             return false;
         }
-
-        ifs.close();
         cache_valid = true;
         return true;
     }

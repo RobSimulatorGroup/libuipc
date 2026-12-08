@@ -1,4 +1,6 @@
 #include <uipc/common/resident_thread.h>
+#include <uipc/common/log.h>
+#include <exception>
 #include <thread>
 #include <queue>
 #include <mutex>
@@ -10,41 +12,51 @@ namespace uipc
 {
 class ResidentThread::Impl
 {
+    struct State
+    {
+        std::function<void()>   waiting_task;
+        mutable std::mutex      mtx;
+        std::condition_variable cv;
+        bool                    stop_flag = false;
+        std::atomic_bool        done{true};
+    };
+
   public:
     Impl()
-        : stop_flag(false)
+        : state(std::make_shared<State>())
     {
-        worker = std::thread([this] { this->run(); });
+        auto s = state;
+        worker = std::thread([s] { run(s); });
     }
 
     ~Impl()
     {
         {
-            std::unique_lock<std::mutex> lock(mtx);
-            stop_flag = true;
-            cv.notify_all();
+            std::unique_lock<std::mutex> lock(state->mtx);
+            state->stop_flag = true;
+            state->cv.notify_all();
         }
-        worker.join();
+        if(worker.joinable())
+        {
+            if(worker.get_id() == std::this_thread::get_id())
+                worker.detach();
+            else
+                worker.join();
+        }
     }
 
     bool post(std::function<void()> task)
     {
-        bool success = false;
+        std::unique_lock<std::mutex> lock(state->mtx);
+        if(state->waiting_task)
+            return false;
+        if(task)
         {
-            std::unique_lock<std::mutex> lock(mtx);
-            if(waiting_task)
-            {
-                success = false;
-            }
-            else
-            {
-                success      = true;
-                waiting_task = std::move(task);
-                cv.notify_one();
-            }
+            state->waiting_task = std::move(task);
+            state->done.store(false, std::memory_order_release);
+            state->cv.notify_one();
         }
-
-        return success;
+        return true;
     }
 
     std::size_t hash() const
@@ -52,43 +64,54 @@ class ResidentThread::Impl
         return std::hash<std::thread::id>()(worker.get_id());
     }
 
-    bool is_ready() const { return done; }
+    bool is_ready() const
+    {
+        return state->done.load(std::memory_order_acquire);
+    }
 
   private:
-    void run()
+    static void run(const std::shared_ptr<State>& s)
     {
         while(true)
         {
             std::function<void()> local;
             {
-                std::unique_lock<std::mutex> lock(mtx);
-                cv.wait(lock,
-                        [this] { return waiting_task != nullptr || stop_flag; });
-                if(stop_flag && waiting_task == nullptr)
-                    break;
-                local        = std::move(waiting_task);
-                waiting_task = nullptr;
+                std::unique_lock<std::mutex> lock(s->mtx);
+                if(!s->waiting_task)
+                {
+                    s->done.store(true, std::memory_order_release);
+                    s->cv.wait(lock,
+                               [&s] {
+                                   return s->waiting_task != nullptr || s->stop_flag;
+                               });
+                    if(s->stop_flag && s->waiting_task == nullptr)
+                        break;
+                }
+                local           = std::move(s->waiting_task);
+                s->waiting_task = nullptr;
+                s->done.store(false, std::memory_order_release);
             }
 
             if(local)
             {
-                done = false;
-                local();
-                done = true;
-            }
-            else
-            {
-                done = true;
+                try
+                {
+                    local();
+                }
+                catch(const std::exception& e)
+                {
+                    logger::error("Exception in ResidentThread: {}", e.what());
+                }
+                catch(...)
+                {
+                    logger::error("Unknown exception in ResidentThread");
+                }
             }
         }
     }
 
-    std::thread             worker;
-    std::function<void()>   waiting_task;
-    mutable std::mutex      mtx;
-    std::condition_variable cv;
-    bool                    stop_flag;
-    std::atomic_bool        done{true};
+    std::shared_ptr<State> state;
+    std::thread            worker;
 };
 
 ResidentThread::ResidentThread()

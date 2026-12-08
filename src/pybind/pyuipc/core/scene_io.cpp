@@ -1,4 +1,5 @@
 #include <pyuipc/core/scene_io.h>
+#include <pyuipc/as_numpy.h>
 #include <uipc/io/scene_io.h>
 #include <uipc/core/scene_snapshot.h>
 
@@ -11,6 +12,7 @@ PySceneIO::PySceneIO(py::module& m)
         m, "SceneIO", R"(SceneIO class for loading and saving scenes to/from files and JSON.)");
     class_SceneIO.def(py::init<Scene&>(),
                       py::arg("scene"),
+                      py::keep_alive<1, 2>(),
                       R"(Create a SceneIO instance for a scene.
 Args:
     scene: Scene to perform I/O operations on.)");
@@ -104,5 +106,48 @@ Args:
     reference: Reference scene snapshot for comparison.
 Returns:
     dict: JSON dictionary containing committed changes.)");
+
+    auto class_SceneSurfaceCache = py::class_<SceneSurfaceCache>(
+        m, "SceneSurfaceCache", R"(Topology-aware cache for fast per-frame surface position updates.)");
+
+    py::enum_<SceneSurfaceCache::UpdateStatus>(class_SceneSurfaceCache, "UpdateStatus")
+        .value("Unchanged", SceneSurfaceCache::UpdateStatus::Unchanged)
+        .value("PositionsUpdated", SceneSurfaceCache::UpdateStatus::PositionsUpdated)
+        .value("TopologyRebuilt", SceneSurfaceCache::UpdateStatus::TopologyRebuilt);
+
+    class_SceneSurfaceCache.def(py::init<Scene&, IndexT>(),
+                                py::arg("scene"),
+                                py::arg("dim") = 2,
+                                py::keep_alive<1, 2>(),
+                                R"(Create a topology-aware surface cache for a scene.
+Args:
+    scene: Scene to track.
+    dim: Target simplex dimension (-1, 0, 1, or 2).)");
+    class_SceneSurfaceCache.def("update",
+                                &SceneSurfaceCache::update,
+                                R"(Synchronize cached surface positions and topology with the scene.
+Returns:
+    UpdateStatus: Whether nothing changed, only positions changed, or topology was rebuilt.)");
+    class_SceneSurfaceCache.def("invalidate",
+                                &SceneSurfaceCache::invalidate,
+                                R"(Force a full topology and surface rebuild on the next update().)");
+    class_SceneSurfaceCache.def(
+        "surface",
+        [](const SceneSurfaceCache& self) { return self.surface_shared(); },
+        R"(Get the merged SimplicialComplex from the latest topology rebuild.)");
+    class_SceneSurfaceCache.def(
+        "positions",
+        [](const SceneSurfaceCache& self)
+        {
+            auto                buf = self.positions_buffer();
+            span<const Vector3> s   = *buf;
+            py::capsule owner(new S<const vector<Vector3>>(std::move(buf)),
+                              [](void* p) {
+                                  delete static_cast<S<const vector<Vector3>>*>(p);
+                              });
+            return as_numpy(s, owner);
+        },
+        R"(Get a read-only zero-copy NumPy view of the live surface vertex positions.)");
+    class_SceneSurfaceCache.def("dim", &SceneSurfaceCache::dim, R"(Get the target simplex dimension tracked by this cache.)");
 }
 }  // namespace pyuipc::core

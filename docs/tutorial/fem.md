@@ -7,6 +7,11 @@ is isolated from collision behavior.
 
 ## What defines a deformable solid
 
+The native material conversion matches the SNK1 small-strain response to the
+entered physical E/nu. See the
+[material specification](../specification/constitutions/stable_neo_hookean.md)
+for the coefficient mapping and migration from the pre-2026-10-19 calibration.
+
 | Part | API | Meaning |
 | --- | --- | --- |
 | Rest mesh | `tetmesh(vertices, tetrahedra)` | Tetrahedral material domain and rest positions. |
@@ -78,7 +83,7 @@ then mark selected vertices:
 Fixed vertices remain part of the deformable mesh and still participate in
 surface contact. To prescribe time-dependent motion rather than a permanent
 pin, use a soft position constraint and update its animation state; see the
-animation tutorial and the `92_twisting_bar` sample.
+animation tutorial and the `50_twisting_bar` sample.
 
 ## Adding ground contact
 
@@ -140,9 +145,9 @@ activation distances and material stiffness.
 ## Deeper examples and implementation evidence
 
 - animated FEM boundary conditions:
-  [`3_periodically_pressed_tetrahedron`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/3_periodically_pressed_tetrahedron/main.py)
+  [`3_periodically_pressed_tetrahedron`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/forward/3_periodically_pressed_tetrahedron/main.py)
 - larger FEM and MAS setup:
-  [`89_mas_bunny`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/89_mas_bunny/main.py)
+  [`47_mas_bunny`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/forward/47_mas_bunny/main.py)
 - C++ gravity, contact, and pin regressions:
   [`13_fem_3d_gravity.cpp`](https://github.com/spiriMirror/libuipc/blob/main/apps/tests/sim_case/13_fem_3d_gravity.cpp),
   [`14_fem_3d_ground_contact.cpp`](https://github.com/spiriMirror/libuipc/blob/main/apps/tests/sim_case/14_fem_3d_ground_contact.cpp),

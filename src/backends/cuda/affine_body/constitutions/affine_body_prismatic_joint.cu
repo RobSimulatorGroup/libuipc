@@ -1,3 +1,28 @@
+/*
+ * NVIDIA contributions: warp-cooperative joint and joint-limit Hessian
+ * assembly, side-stream launches and one-warp launch shapes.
+ *
+ * The NVIDIA notice applies to the contributions described above, not to the
+ * pre-existing libuipc or other contributors' code.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #include <affine_body/inter_affine_body_constraint.h>
 #include <affine_body/inter_affine_body_constitution.h>
 #include <affine_body/constitutions/affine_body_prismatic_joint_function.h>
@@ -7,11 +32,17 @@
 #include <uipc/builtin/attribute_name.h>
 #include <utils/offset_count_collection.h>
 #include <utils/make_spd.h>
+#include <utils/warp_spd.h>
+#include <utils/warp_joint_hessian.h>
 #include <utils/matrix_assembler.h>
 #include <uipc/common/enumerate.h>
 #include <affine_body/utils.h>
 #include <affine_body/affine_body_external_force_reporter.h>
 #include <joint_dof_system/joint_dof_reporter.h>
+#include <affine_body/joint_index_mapping.h>
+#include <affine_body/frame_control.h>
+#include <affine_body/joint_adjoint_replayer.h>
+#include <sim_engine.h>
 #include <cuda_tool/cuda_tool.h>
 #include <numbers>
 
@@ -186,21 +217,35 @@ namespace
         DVA.segment<2>(2 * I).write(indices, G);
     }
 
-    __global__ void affine_body_prismatic_joint_compute_gradient_hessian_k2_kernel(
-        cuda_tool::CBufferView<Vector2i>            body_ids,
-        cuda_tool::CBufferView<Vector6>             rest_cs,
-        cuda_tool::CBufferView<Vector6>             rest_ts,
-        cuda_tool::CBufferView<Vector6>             rest_ns,
-        cuda_tool::CBufferView<Vector6>             rest_bs,
-        cuda_tool::CBufferView<Float>               strength_ratio,
-        cuda_tool::CBufferView<ABDJacobiDyadicMass> body_masses,
-        cuda_tool::CBufferView<Vector12>            qs,
-        cuda_tool::TripletMatrixView<Float, 12>     H12x12s,
-        int                                         n)
+    // One warp per joint (launched with JointWarpSize threads per block): the
+    // 9x9 frame Hessian is projected by all lanes together
+    // (utils/warp_spd.h) and the lanes share the 24x24 J01^T H01 J01 and the
+    // q-independent orientation Hessian; the generated F01 code runs
+    // redundantly on every lane, which costs no more than on one.
+    template <bool ProjectHessian>
+    __global__ void __launch_bounds__(JointWarpSize)
+        affine_body_prismatic_joint_compute_gradient_hessian_k2_kernel(
+            cuda_tool::CBufferView<Vector2i>            body_ids,
+            cuda_tool::CBufferView<Vector6>             rest_cs,
+            cuda_tool::CBufferView<Vector6>             rest_ts,
+            cuda_tool::CBufferView<Vector6>             rest_ns,
+            cuda_tool::CBufferView<Vector6>             rest_bs,
+            cuda_tool::CBufferView<Float>               strength_ratio,
+            cuda_tool::CBufferView<ABDJacobiDyadicMass> body_masses,
+            cuda_tool::CBufferView<Vector12>            qs,
+            cuda_tool::TripletMatrixView<Float, 12>     H12x12s,
+            int                                         n)
     {
-        int I = blockIdx.x * blockDim.x + threadIdx.x;
+        const int I    = blockIdx.x;
+        const int lane = threadIdx.x;
         if(I >= n)
             return;
+
+        __shared__ Float H[24 * 24];
+        __shared__ Float A[81], A2[81], V[81], V2[81], P[81];
+        __shared__ Float rot[warp_spd_rot_size<9>];
+        __shared__ int   part[9];
+
         Vector2i bids = body_ids(I);
 
         Float kappa = strength_ratio(I)
@@ -209,53 +254,55 @@ namespace
         Vector12 qi = qs(bids(0));
         Vector12 qj = qs(bids(1));
 
-        auto& rest_c = rest_cs(I);
-        auto& rest_t = rest_ts(I);
-        auto& rest_n = rest_ns(I);
-        auto& rest_b = rest_bs(I);
+        const Vector6& rest_c = rest_cs(I);
+        const Vector6& rest_t = rest_ts(I);
+        const Vector6& rest_n = rest_ns(I);
+        const Vector6& rest_b = rest_bs(I);
 
-        // Create Frame F01
-        Vector9 F01;
-        PJ::F01<Float>(F01,
-                       rest_c.segment<3>(0),  // ci_bar
-                       rest_t.segment<3>(0),  // ti_bar
-                       qi,                    // qi
-                       rest_c.segment<3>(3),  // cj_bar
-                       rest_t.segment<3>(3),  // tj_bar
-                       qj                     // qj
-        );
+        {
+            // Create Frame F01
+            Vector9 F01;
+            PJ::F01<Float>(F01,
+                           rest_c.segment<3>(0),  // ci_bar
+                           rest_t.segment<3>(0),  // ti_bar
+                           qi,                    // qi
+                           rest_c.segment<3>(3),  // cj_bar
+                           rest_t.segment<3>(3),  // tj_bar
+                           qj                     // qj
+            );
 
-        // Get Hessian based on Frame F01
-        Matrix9x9 H01;
-        PJ::ddE01ddF01(H01, kappa, F01);
+            // Get Hessian based on Frame F01
+            Matrix9x9 H01;
+            PJ::ddE01ddF01(H01, kappa, F01);
+#pragma unroll
+            for(int e = 0; e < 81; ++e)
+                if((e & 31) == lane)
+                    A[e] = H01(e % 9, e / 9);
+        }
+        __syncwarp();
 
         // Ensure H01 is SPD
-        make_spd(H01);
+        if constexpr(ProjectHessian)
+            warp_make_spd<9>(A, A2, V, V2, rot, part, P, lane);
+        else
+            for(int e = lane; e < 81; e += 32)
+                P[e] = A[e];
+        __syncwarp();
 
-        Matrix24x24 J01T_H01_J01;
-        PJ::J01T_H01_J01<Float>(J01T_H01_J01,
-                                H01,
-                                rest_c.segment<3>(0),   // ci_bar
-                                rest_t.segment<3>(0),   // ti_bar
-                                rest_c.segment<3>(3),   // cj_bar
-                                rest_t.segment<3>(3));  // tj_bar
+        // H = J01^T H01 J01 + ddE23/ddQ (the latter does not depend on q)
+        const Vector3 ci = rest_c.segment<3>(0), cj = rest_c.segment<3>(3);
+        const Vector3 ti = rest_t.segment<3>(0), tj = rest_t.segment<3>(3);
+        const Vector3 ni = rest_n.segment<3>(0), nj = rest_n.segment<3>(3);
+        const Vector3 bi = rest_b.segment<3>(0), bj = rest_b.segment<3>(3);
+        for(int e = lane; e < 576; e += 32)
+        {
+            const int a = e % 24, b = e / 24;
+            H[e] = prismatic_jt_h_j_entry<1>(P, ci, ti, cj, tj, a, b)
+                   + prismatic_e23_hessian_entry(kappa, ni, bi, nj, bj, a, b);
+        }
+        __syncwarp();
 
-        // Get Hessian based on [qi,qj] directly
-        Matrix24x24 ddE23ddQ;
-        PJ::ddE23ddQ<Float>(ddE23ddQ,
-                            kappa,
-                            rest_n.segment<3>(0),  // ni_bar
-                            rest_b.segment<3>(0),  // bi_bar
-                            qi,                    // qi
-                            rest_n.segment<3>(3),  // nj_bar
-                            rest_b.segment<3>(3),  // bj_bar
-                            qj                     // qj
-        );
-        Matrix24x24 H = J01T_H01_J01 + ddE23ddQ;
-
-        TripletMatrixAssembler TMA{H12x12s};
-        Vector2i               indices = {bids(0), bids(1)};
-        TMA.half_block<2>(HalfHessianSize * I).write(indices, H);
+        warp_write_half_block2(H12x12s, HalfHessianSize * I, bids, bids, H, lane);
     }
 
     __global__ void affine_body_driving_prismatic_joint_compute_energy_kernel(
@@ -386,6 +433,7 @@ namespace
         DVA.segment<StencilSize>(StencilSize * I).write(bids, J01T_G01);
     }
 
+    template <bool ProjectHessian>
     __global__ void affine_body_driving_prismatic_joint_compute_gradient_hessian_k2_kernel(
         cuda_tool::CBufferView<Vector2i>            body_ids,
         cuda_tool::CBufferView<IndexT>              is_constrained,
@@ -445,7 +493,8 @@ namespace
         // Hessian
         Matrix9x9 H01;
         DPJ::ddE01ddF01(H01, kappa, F01_q, d_tidle);
-        make_spd(H01);
+        if constexpr(ProjectHessian)
+            make_spd(H01);
         Matrix24x24 J01T_H01_J01;
         DPJ::J01T_H01_J01<Float>(J01T_H01_J01,
                                  H01,
@@ -460,6 +509,7 @@ namespace
     __global__ void affine_body_prismatic_joint_external_force_step_kernel(
         cuda_tool::BufferView<Vector12>  external_forces,
         cuda_tool::CBufferView<Vector2i> body_ids,
+        cuda_tool::CBufferView<IndexT>   joint_indices,
         cuda_tool::CBufferView<Float>    forces,
         cuda_tool::CBufferView<Vector6>  rest_tangents,
         cuda_tool::CBufferView<IndexT>   constrained_flags,
@@ -472,10 +522,11 @@ namespace
         if(constrained_flags(i) == 0)
             return;
 
-        Vector2i bids = body_ids(i);
-        Float    f    = forces(i);
+        const auto joint = joint_indices(i);
+        Vector2i   bids  = body_ids(joint);
+        Float      f     = forces(i);
 
-        const Vector6& t_bar = rest_tangents(i);
+        const Vector6& t_bar = rest_tangents(joint);
 
         Vector12 q_i = qs(bids(0));
         Vector12 q_j = qs(bids(1));
@@ -576,21 +627,33 @@ namespace
         DVA.segment<2>(2 * I).write(bid, G);
     }
 
-    __global__ void affine_body_prismatic_joint_limit_compute_gradient_hessian_k2_kernel(
-        cuda_tool::CBufferView<Vector2i>        body_ids,
-        cuda_tool::CBufferView<Vector6>         rest_cs,
-        cuda_tool::CBufferView<Vector6>         rest_ts,
-        cuda_tool::CBufferView<Float>           init_distances,
-        cuda_tool::CBufferView<Float>           lowers,
-        cuda_tool::CBufferView<Float>           uppers,
-        cuda_tool::CBufferView<Float>           strengths,
-        cuda_tool::CBufferView<Vector12>        qs,
-        cuda_tool::TripletMatrixView<Float, 12> H12x12s,
-        int                                     n)
+    // One warp per joint (launched with JointWarpSize threads per block), as
+    // affine_body_prismatic_joint_compute_gradient_hessian_k2_kernel.
+    template <bool ProjectHessian>
+    __global__ void __launch_bounds__(JointWarpSize)
+        affine_body_prismatic_joint_limit_compute_gradient_hessian_k2_kernel(
+            cuda_tool::CBufferView<Vector2i>        body_ids,
+            cuda_tool::CBufferView<Vector6>         rest_cs,
+            cuda_tool::CBufferView<Vector6>         rest_ts,
+            cuda_tool::CBufferView<Float>           init_distances,
+            cuda_tool::CBufferView<Float>           lowers,
+            cuda_tool::CBufferView<Float>           uppers,
+            cuda_tool::CBufferView<Float>           strengths,
+            cuda_tool::CBufferView<Vector12>        qs,
+            cuda_tool::TripletMatrixView<Float, 12> H12x12s,
+            int                                     n)
     {
-        int I = blockIdx.x * blockDim.x + threadIdx.x;
+        const int I    = blockIdx.x;
+        const int lane = threadIdx.x;
         if(I >= n)
             return;
+
+        __shared__ Float H[24 * 24];
+        __shared__ Float dx_dq_s[24];
+        __shared__ Float A[81], A2[81], V[81], V2[81], P[81];
+        __shared__ Float rot[warp_spd_rot_size<9>];
+        __shared__ int   part[9];
+
         Vector2i bid = body_ids(I);
 
         const Vector6& C_bar = rest_cs(I);
@@ -610,18 +673,53 @@ namespace
         Float d2E_dx2 = 0.0f;
         joint_limit::eval_penalty_derivatives<Float>(x, lower, upper, strength, dE_dx, d2E_dx2);
 
-        Vector24 dx_dq;
-        compute_absolute_distance_derivative(dx_dq, C_bar, t_bar, qk, ql);
-
-        Matrix24x24 H = d2E_dx2 * (dx_dq * dx_dq.transpose());
-
-        if(dE_dx != 0.0f)
         {
-            compute_absolute_distance_hessian(H, dE_dx, C_bar, t_bar, qk, ql);
+            Vector24 dx_dq;
+            compute_absolute_distance_derivative(dx_dq, C_bar, t_bar, qk, ql);
+#pragma unroll
+            for(int k = 0; k < 24; ++k)
+                if(k == lane)
+                    dx_dq_s[k] = dx_dq(k);
         }
+        __syncwarp();
 
-        TripletMatrixAssembler TMA{H12x12s};
-        TMA.half_block<2>(HalfHessianSize * I).write(bid, H);
+        for(int e = lane; e < 576; e += 32)
+            H[e] = d2E_dx2 * (dx_dq_s[e % 24] * dx_dq_s[e / 24]);
+
+        if(dE_dx != 0.0f)  // uniform over the warp
+        {
+            {
+                Vector9 F01_q;
+                DPJ::F01_q<Float>(F01_q,
+                                  C_bar.segment<3>(0),
+                                  t_bar.segment<3>(0),
+                                  qk,
+                                  C_bar.segment<3>(3),
+                                  t_bar.segment<3>(3),
+                                  ql);
+                Matrix9x9 ddx_ddF;
+                DPJ::ddxdF01(ddx_ddF, F01_q);
+#pragma unroll
+                for(int e = 0; e < 81; ++e)
+                    if((e & 31) == lane)
+                        A[e] = dE_dx * ddx_ddF(e % 9, e / 9);
+            }
+            __syncwarp();
+            if constexpr(ProjectHessian)
+                warp_make_spd<9>(A, A2, V, V2, rot, part, P, lane);
+            else
+                for(int e = lane; e < 81; e += 32)
+                    P[e] = A[e];
+            __syncwarp();
+
+            const Vector3 ci = C_bar.segment<3>(0), cj = C_bar.segment<3>(3);
+            const Vector3 ti = t_bar.segment<3>(0), tj = t_bar.segment<3>(3);
+            for(int e = lane; e < 576; e += 32)
+                H[e] += prismatic_jt_h_j_entry<-1>(P, ci, ti, cj, tj, e % 24, e / 24);
+        }
+        __syncwarp();
+
+        warp_write_half_block2(H12x12s, HalfHessianSize * I, bid, bid, H, lane);
     }
 }  // namespace
 
@@ -914,7 +1012,7 @@ class AffineBodyPrismaticJoint final : public InterAffineBodyConstitution
         auto k       = affine_body_prismatic_joint_compute_energy_kernel;
         int  n       = (int)body_ids.size();
         if(n > 0)
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, info.stream()>>>(
                 body_ids.cview(),
                 rest_cs.cview(),
                 rest_ts.cview(),
@@ -943,7 +1041,7 @@ class AffineBodyPrismaticJoint final : public InterAffineBodyConstitution
         if(n > 0)
         {
             auto k = affine_body_prismatic_joint_compute_gradient_hessian_k1_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, info.stream()>>>(
                 body_ids.cview(),
                 rest_cs.cview(),
                 rest_ts.cview(),
@@ -961,18 +1059,20 @@ class AffineBodyPrismaticJoint final : public InterAffineBodyConstitution
 
         if(n > 0)
         {
-            auto k = affine_body_prismatic_joint_compute_gradient_hessian_k2_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
-                body_ids.cview(),
-                rest_cs.cview(),
-                rest_ts.cview(),
-                rest_ns.cview(),
-                rest_bs.cview(),
-                strength_ratios.cview(),
-                info.body_masses(),
-                info.qs(),
-                info.hessians(),
-                n);
+            auto k =
+                engine().is_backward() ?
+                    affine_body_prismatic_joint_compute_gradient_hessian_k2_kernel<false> :
+                    affine_body_prismatic_joint_compute_gradient_hessian_k2_kernel<true>;
+            k<<<n, JointWarpSize, 0, info.stream()>>>(body_ids.cview(),
+                                                      rest_cs.cview(),
+                                                      rest_ts.cview(),
+                                                      rest_ns.cview(),
+                                                      rest_bs.cview(),
+                                                      strength_ratios.cview(),
+                                                      info.body_masses(),
+                                                      info.qs(),
+                                                      info.hessians(),
+                                                      n);
         }
     };
 
@@ -990,7 +1090,8 @@ class AffineBodyPrismaticJoint final : public InterAffineBodyConstitution
         auto path  = info.dump_path(UIPC_RELATIVE_SOURCE_FILE);
         auto frame = info.frame();
 
-        return curr_distances_dump.load(fmt::format("{}pj_current_distances.{}", path, frame));
+        return curr_distances_dump.load(fmt::format("{}pj_current_distances.{}", path, frame),
+                                        current_distances);
     }
 
     void do_apply_recover(RecoverInfo& info) override
@@ -1070,10 +1171,11 @@ class AffineBodyDrivingPrismaticJoint : public InterAffineBodyConstraint
     // (see sanity check in do_init).
     OffsetCountCollection<IndexT> h_geo_joint_offsets_counts;
 
-    vector<IndexT> h_is_constrained;
-    vector<Float>  h_strength_ratios;
-    vector<IndexT> h_is_passive;
-    vector<Float>  h_aim_distances;
+    vector<IndexT>       h_is_constrained;
+    vector<Float>        h_strength_ratios;
+    vector<IndexT>       h_is_passive;
+    vector<Float>        h_aim_distances;
+    vector<FrameControl> frame_controls;
 
     // Device
     cuda_tool::DeviceBuffer<IndexT> is_constrained;
@@ -1153,6 +1255,7 @@ class AffineBodyDrivingPrismaticJoint : public InterAffineBodyConstraint
 
                 auto aim_distances = sc->edges().find<Float>("aim_distance");
                 UIPC_ASSERT(aim_distances, "AffineBodyDrivingPrismaticJoint: Geometry must have 'aim_distance' attribute on `edges`")
+                frame_controls.emplace_back(geo, "edges", "aim_distance");
                 std::ranges::copy(aim_distances->view(),
                                   std::back_inserter(aim_distances_list));
 
@@ -1229,7 +1332,8 @@ class AffineBodyDrivingPrismaticJoint : public InterAffineBodyConstraint
 
                 auto aim_distances = sc->edges().find<Float>("aim_distance");
                 UIPC_ASSERT(aim_distances, "AffineBodyDrivingPrismaticJoint: Geometry must have 'aim_distance' attribute on `edges`");
-                std::ranges::copy(aim_distances->view(),
+                std::ranges::copy(frame_controls[geo_joint_index].values(
+                                      engine().frame(), aim_distances->view()),
                                   span{h_aim_distances}.subspan(offset, count).begin());
 
                 ++geo_joint_index;
@@ -1260,7 +1364,7 @@ class AffineBodyDrivingPrismaticJoint : public InterAffineBodyConstraint
         auto k = affine_body_driving_prismatic_joint_compute_energy_kernel;
         int  n = (int)is_constrained.size();
         if(n > 0)
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, info.stream()>>>(
                 prismatic_joint->body_ids.cview(),
                 is_constrained.cview(),
                 is_passive.cview(),
@@ -1282,7 +1386,7 @@ class AffineBodyDrivingPrismaticJoint : public InterAffineBodyConstraint
         if(n > 0)
         {
             auto k = affine_body_driving_prismatic_joint_compute_gradient_hessian_k1_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, info.stream()>>>(
                 prismatic_joint->body_ids.cview(),
                 is_constrained.cview(),
                 is_passive.cview(),
@@ -1303,8 +1407,11 @@ class AffineBodyDrivingPrismaticJoint : public InterAffineBodyConstraint
 
         if(n > 0)
         {
-            auto k = affine_body_driving_prismatic_joint_compute_gradient_hessian_k2_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            auto k =
+                engine().is_backward() ?
+                    affine_body_driving_prismatic_joint_compute_gradient_hessian_k2_kernel<false> :
+                    affine_body_driving_prismatic_joint_compute_gradient_hessian_k2_kernel<true>;
+            k<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, info.stream()>>>(
                 prismatic_joint->body_ids.cview(),
                 is_constrained.cview(),
                 is_passive.cview(),
@@ -1339,11 +1446,13 @@ class AffineBodyPrismaticJointExternalForceConstraint final : public InterAffine
 
     SimSystemSlot<AffineBodyPrismaticJoint> prismatic_joint;
 
-    vector<Float>  h_forces;
-    vector<IndexT> h_is_constrained;
+    vector<Float>        h_forces;
+    vector<FrameControl> frame_controls;
+    vector<IndexT>       h_is_constrained;
 
     cuda_tool::DeviceBuffer<Float>  forces;
     cuda_tool::DeviceBuffer<IndexT> is_constrained;
+    cuda_tool::DeviceBuffer<IndexT> joint_indices;
 
     void do_build(BuildInfo& info) override
     {
@@ -1370,6 +1479,7 @@ class AffineBodyPrismaticJointExternalForceConstraint final : public InterAffine
 
                 auto external_force = sc->edges().find<Float>("external_force");
                 UIPC_ASSERT(external_force, "AffineBodyPrismaticJointExternalForceConstraint: Geometry must have 'external_force' attribute on `edges`");
+                frame_controls.emplace_back(geo, "edges", "external_force");
                 auto external_force_view = external_force->view();
 
                 for(SizeT i = 0; i < sc->edges().size(); ++i)
@@ -1382,6 +1492,11 @@ class AffineBodyPrismaticJointExternalForceConstraint final : public InterAffine
         SizeT N = h_forces.size();
         if(N > 0)
         {
+            const auto indices =
+                joint_indices_for_constraints(*prismatic_joint.view(),
+                                              info.anim_inter_geo_infos());
+            UIPC_ASSERT_THROW(indices.size() == N, "Joint force layout mismatch");
+            joint_indices.copy_from(indices);
             forces.copy_from(h_forces);
             is_constrained.copy_from(h_is_constrained);
         }
@@ -1391,7 +1506,8 @@ class AffineBodyPrismaticJointExternalForceConstraint final : public InterAffine
     {
         auto geo_slots = world().scene().geometries();
 
-        SizeT offset = 0;
+        SizeT offset         = 0;
+        SizeT geometry_index = 0;
         info.for_each(
             geo_slots,
             [&](const InterAffineBodyConstitutionManager::ForEachInfo& I, geometry::Geometry& geo)
@@ -1406,7 +1522,8 @@ class AffineBodyPrismaticJointExternalForceConstraint final : public InterAffine
 
                 auto external_force = sc->edges().find<Float>("external_force");
                 UIPC_ASSERT(external_force, "AffineBodyPrismaticJointExternalForceConstraint: Geometry must have 'external_force' attribute on `edges`");
-                auto external_force_view = external_force->view();
+                auto external_force_view = frame_controls[geometry_index++].values(
+                    engine().frame(), external_force->view());
 
                 auto Es = sc->edges().topo().view();
                 for(auto&& [i, e] : enumerate(Es))
@@ -1478,6 +1595,7 @@ class AffineBodyPrismaticJointExternalForce final : public AffineBodyExternalFor
         k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
             info.external_forces(),
             constraint->prismatic_joint->body_ids.cview(),
+            constraint->joint_indices.cview(),
             constraint->forces.cview(),
             constraint->prismatic_joint->rest_ts.cview(),
             constraint->is_constrained.cview(),
@@ -1640,7 +1758,7 @@ class AffineBodyPrismaticJointLimit final : public InterAffineBodyConstitution
         auto k = affine_body_prismatic_joint_limit_compute_energy_kernel;
         int  n = (int)ref_qs.size();
         if(n > 0)
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, info.stream()>>>(
                 prismatic_joint->body_ids.cview(),
                 prismatic_joint->rest_cs.cview(),
                 prismatic_joint->rest_ts.cview(),
@@ -1668,7 +1786,7 @@ class AffineBodyPrismaticJointLimit final : public InterAffineBodyConstitution
         if(n > 0)
         {
             auto k = affine_body_prismatic_joint_limit_compute_gradient_hessian_k1_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::spread_grid_dim(n), cuda_tool::spread_block_dim, 0, info.stream()>>>(
                 prismatic_joint->body_ids.cview(),
                 prismatic_joint->rest_cs.cview(),
                 prismatic_joint->rest_ts.cview(),
@@ -1686,8 +1804,11 @@ class AffineBodyPrismaticJointLimit final : public InterAffineBodyConstitution
 
         if(n > 0)
         {
-            auto k = affine_body_prismatic_joint_limit_compute_gradient_hessian_k2_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            auto k =
+                engine().is_backward() ?
+                    affine_body_prismatic_joint_limit_compute_gradient_hessian_k2_kernel<false> :
+                    affine_body_prismatic_joint_limit_compute_gradient_hessian_k2_kernel<true>;
+            k<<<n, JointWarpSize, 0, info.stream()>>>(
                 prismatic_joint->body_ids.cview(),
                 prismatic_joint->rest_cs.cview(),
                 prismatic_joint->rest_ts.cview(),
@@ -1704,5 +1825,16 @@ class AffineBodyPrismaticJointLimit final : public InterAffineBodyConstitution
     U64 get_uid() const noexcept override { return ConstitutionUID; }
 };
 REGISTER_SIM_SYSTEM(AffineBodyPrismaticJointLimit);
+
+class PrismaticJointAdjoint final
+    : public JointAdjointReplayer<AffineBodyPrismaticJoint, AffineBodyDrivingPrismaticJoint, AffineBodyPrismaticJointExternalForceConstraint, AffineBodyPrismaticJointLimit, false>
+{
+    using Base =
+        JointAdjointReplayer<AffineBodyPrismaticJoint, AffineBodyDrivingPrismaticJoint, AffineBodyPrismaticJointExternalForceConstraint, AffineBodyPrismaticJointLimit, false>;
+
+  public:
+    using Base::Base;
+};
+REGISTER_SIM_SYSTEM(PrismaticJointAdjoint);
 
 }  // namespace uipc::backend::cuda

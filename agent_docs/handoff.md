@@ -1,5 +1,461 @@
 # Handoff — Current State of the Repo
 
+> **PR #527 CI follow-up (2026-11-29).** `FrameHistory` uses `std::vector`
+> for host frame ranges to compile with CUDA 12.8 and MSVC 14.44.
+> Return-dependent Python lifetime policies check the result before running
+> on pybind11 3.1.0, so `uipc.view` reports invalid arguments as `TypeError`.
+> The Linux internal CUDA test fixtures report zero coordinates for their
+> synthetic linear systems through the current-DOF interface.
+
+> **Local differentiable port (2026-11-29).** On `diff-port-incremental`,
+> see the [commit map and validation gates](diff-port-incremental.md).
+> The owner handles publication. Do not push this branch.
+
+> **PR #519**. Keep the stride-aware mesh factories and ABD conversions.
+> Raw span consumers check contiguity and alignment; batched in-place
+> `Transform.apply_to` follows the caller's writable view.
+
+> **XMake dependency compatibility (2026-11-28)**. The shared flag helper
+> includes magic_enum's separate bitwise header when available.
+
+> **Python and Blender audit follow-up (2026-11-28)**. Borrowed collection
+> facades retain their native owners. The addon fingerprints the assigned
+> Action slot, handles winding per outer solid and preserves cavities, and
+> reads final worker status after observing process exit. MeshDoctor checks
+> FEM inputs and supports headless CLI operation.
+
+> **Solver and recovery audit follow-up (2026-11-28)**. The restart control
+> compares the next step after a fresh-engine restore against continuous
+> simulation. Point/plane, point/triangle and edge/edge AL contacts matched at
+> frames 4 and 8. Old AL dumps without the required history report failure.
+> BDF2 free flight and strict-limit error reporting are covered for both
+> body families and both contact pipelines, respectively.
+
+> **File I/O audit follow-up (2026-11-28)**. URDF geometry offsets are applied
+> once in their own link frames. Optional visuals fall back to collision display,
+> and meshless endpoints use ID `-1`. OBJ line records preserve consecutive
+> segments. MSH exports use Gmsh simplex types, and Python mesh writing accepts
+> `filename=` and `sc=`. OpenUSD stage opening reports a missing file immediately.
+
+> **Geometry and material audit follow-up (2026-11-28)**. Outward face labels
+> survive relabeling, motor targets use local axes, and a shell reassigned
+> to solid ABD uses the solid body-force integral. For plastic bending,
+> the isolated hinge checks the residual against the achieved peak angle
+> minus the yield angle, including the below-yield elastic control.
+
+> **Build and release audit follow-up (2026-11-28)**. Source builds require
+> pybind11 2.12 or newer. The post-build helper validates its staging path
+> before cleanup. Wheel matrix jobs distinguish tag and release events.
+> Manual hotfix dispatch retries a selected release in its original workflow.
+> Documentation builds include public-header changes and fork PR validation.
+> Sample 20 advances once per running GUI callback (samples `2c5d0f6`).
+
+> **Tetrahedral geometry (2026-11-28)**. Region splitting preserves instance
+> attributes and remaps triangle parent IDs. Merging offsets existing parent
+> IDs into the combined cell table. Tetrahedralization uses shell-local
+> origins for its signed boundary-volume check, including cavity boundaries.
+
+> **Triangle surface closure**. The solid ABD volume path now checks every
+> undirected triangle edge for exactly two occurrences. Samples `20045cb`
+> removes a double-sided sheet from `thumb_distal.obj` and closes a gap in
+> `thumb_tip.obj`. All 17 imported collision meshes pass the edge check.
+> The thumb links use their URDF inertias because their closed components
+> overlap. Sample 45 passed 500 frames, and sample 52 passed the four-finger
+> grasp and release checks in two independent 500-frame runs.
+
+> **Python geometry inputs and ABD batches (2026-11-28)**. Mesh factories
+> honor vertex and topology strides. Batched ABD pose and velocity conversion
+> preserves the scalar API's matrix orientation and translation column.
+
+> **Python read-only bindings (2026-11-28)**. Vector and matrix attribute views
+> now reject NumPy assignment, and UID lookup fields reject reassignment.
+> Use `uipc.view(slot)` to write a numeric attribute with copy-on-write.
+
+> **Opt-in preconditioner reuse (2026-11-18)**: `linear_system/keep_preconditioner`
+> (default 0) lets every odd Newton iteration from the third on keep the
+> previous iteration's preconditioner on the standard IPC pipeline. It is off
+> by default: PCG measures its relative tolerance in the norm of its
+> preconditioner, so a one-step-old preconditioner changes the stopping
+> threshold and can end PCG and Newton early, losing momentum (doc 05,
+> doc 08). With the key at 0 every iteration assembles its preconditioners,
+> as before. Tests: `preconditioner_reuse.cu` (which iterations keep, the
+> default and the opt-in, a kept preconditioner preserving the PCG tolerance)
+> and the scene-config schema tests.
+
+> **Linux wheel repository bootstrap (2026-11-11)**: `CIBW_BEFORE_ALL` clears
+> metadata and refreshes OS repositories before installing build tools, with
+> three attempts and 10/20-second backoff. CUDA repositories are disabled only
+> for those `yum` commands; the pinned image and CUDA compilation settings are
+> unchanged. Required AlmaLinux repositories stay enabled and permanent failure
+> stops the job before vcpkg initialization. Fault injection verified recovery
+> after two metadata failures and nonzero exit after three persistent failures;
+> the original command failed on the first transient error.
+
+> **Issue #504 / PR #505 regression coverage (2026-11-05)**: PR #505 was
+> merged into main as `b116f19b`; issue #504 is closed. The follow-up native
+> `ipc_barrier_upper_bound` test exercises the actual energy and first two
+> distance derivatives on host and device at 54 inputs: zero/nonzero thickness,
+> three activation distances, interior points, adjacent floating-point values
+> around the upper bound, the bound itself and a point farther outside. It
+> requires exact zero at/above the bound and preserves the active expressions.
+> The two-plate Python regression additionally checks every completed frame,
+> convergence, iteration limits, finite positions and finite ABD transforms.
+> CMake and XMake both discover the new CUDA test through their existing globs.
+>
+> Release validation on refactor-main with the merged fix: 757 focused native
+> assertions passed; the two-plate regression plus contact finite differences
+> passed 43 Python tests. CPU common/core/geometry passed, CUDA backend passed
+> 28 cases / 1562 assertions, sanity passed 3 / 100 and regression passed 1 / 4.
+> The full single-process simulation aggregate remains 94/95 cases and
+> 14211/14213 assertions: only the previously recorded case 86 plastic-bending
+> residual assertions fail (about 0.03314 rad versus 0.05). No existing threshold
+> was weakened. New Python validation used the freshly built package; this is
+> local CUDA validation, not a claim that the GPU-excluding wheel CI ran it.
+> Logs are under `output/review-504-505/`; build backend SHA-256:
+> `04457a33012326d15adb0cc56620843654b13389a2813085510818a3cbb20080`.
+
+> **Barrier upper-bound assert false positive (2026-10-31)**: pairs sitting
+> exactly at `d == d_hat` (faces placed `d_hat` apart, no load) made the energy
+> kernels abort with `is_active_D ... d^2(0.000000) out of range`. `d^2` was
+> `d_hat^2`, not 0: `filter_active` and the energy kernel evaluate `D` in
+> different translation units and disagree by 1-2 ulp at the bound (measured:
+> filter `D/d_hat^2 - 1 = -1.1e-16`, energy kernel `0`, same flag). The stiff
+> log^2 barrier and its first two derivatives vanish at the bound, so
+> `KappaBarrier`/`dKappaBarrierdD`/`ddKappaBarrierddD` now return 0 for
+> `D >= (d_hat+xi)^2` (its definition), and the four energy kernels assert only
+> `D > xi^2` (zero distance / penetration still aborts). Regression
+> `python/tests/sim_case/test_barrier_upper_bound.py` (`-m cuda`; two plates
+> `d_hat` apart, tilted pose, gravity off): unpatched main aborts in the first
+> `advance()` 3/3, patched passes 3/3; `test_contact_fd.py` 42/42 before and
+> after.
+
+> **MAS correctness follow-up (2026-10-29)**: rechecked aligned hierarchy
+> offsets, unique row writers, convergence guards and same-stream consumption.
+> Expanded the actual-kernel probe to change matrices/residuals while reusing
+> the output and captured graph, including skip/resume and zero-input cases;
+> before/after comparisons and independent dense references passed. Memcheck,
+> racecheck and initcheck reported no errors/hazards in this isolated probe.
+> Both frozen backends completed/converged for 60 MAS-bunny frames in each
+> graph mode 0/1/2 (360 total), with actual capture confirmed for modes 1/2.
+> Production code/binaries are unchanged; this is additional single-environment
+> evidence, not a universal guarantee. The existing case 86 failure remains.
+> See [the follow-up record](performance/2026-10-28-mas-local-solve.md#correctness-follow-up-2026-10-29).
+
+> **MAS local-solve optimization (2026-10-28)**: each cluster row already has a
+> single writer after its CUB reduction. Assign the resulting `float3` directly
+> and remove the preceding `multi_level_Z` clear. This removes one launch per
+> MAS application and three atomics per row, retaining multi-writer coarse
+> residual atomics, existing reductions, precision, partitions and solver/material
+> settings. Rejected inversion-layout experiments were confined to ignored
+> probes; no inversion code changed. See
+> [the scoped evidence record](performance/2026-10-28-mas-local-solve.md).
+>
+> CUDA-event probes measured 23–30% lower clear-plus-local-solve cost for
+> 3–512 clusters; paired stage profiles measured 1.35% lower MAS-bunny FusedPCG
+> time. Three full-window fresh-process runs per version gave 75.065 to 74.650
+> ms/frame (-0.55%) for MAS bunny. Case2, wall/cloth and the pure-ABD control
+> remained within repeat variation; no broad frame-rate claim is made. All
+> 24 throughput runs completed/converged with stable pre/post fingerprints.
+> Hardware details belong only to this experiment's metadata.
+>
+> Validation: exact before/after local results and independent dense references;
+> complete overwrite and converged-skip probes; memcheck zero errors and
+> racecheck zero hazards. CPU common/core/geometry passed, CUDA backend passed
+> 27 cases / 805 assertions, sanity checking 3 / 100, regression 1 / 4, and
+> 67 repository script tests passed. **The full simulation aggregate is not
+> fully green:** both before and after backends pass 94/95 cases and
+> 14211/14213 assertions. Case 86 stress-plastic bending fails two residual-angle
+> thresholds (about 0.03314 rad versus 0.05); it uses diagonal preconditioning
+> and also fails in isolation with the frozen before backend. No test threshold
+> or constitutive change was folded into this performance task; doc 09 tracks
+> the existing failure for separate investigation.
+>
+> Release build and uninstall-first installation succeeded in the selected
+> build environment and default CPython 3.12. Installed MAS/cloth GPU smoke
+> runs passed. Installed/backend build SHA-256 is
+> `30c01f5ea7117645496f5420b7138ee5bee0f9ba49695a31529a0569cc8ae251`.
+> Local evidence/snapshots are under `output/perf-2026-10-28/`; the samples
+> gitlink remains `77f4341`. Nsight hardware counters were unavailable, so the
+> record explicitly distinguishes CUDA-event timing from counter attribution.
+
+> **Community benchmark policy and runnable samples (2026-10-28)**: workload
+> definitions, metrics and reproduction commands are portable; GPU/CPU/driver
+> details are result metadata. Removed the designation of historical desktop
+> measurements as the project's current reference from the README, benchmark
+> guide, agent docs and GPU skill. Historical evidence retains its original
+> values and environment. New comparisons use repeated before/after runs on
+> the same machine with fixed inputs/settings; no universal GPU model or
+> absolute time gate is introduced. The existing `uipc.profile` baseline/check
+> tools remain separate from registry JSON and are documented accordingly.
+>
+> Root registry now has small/standard/stress tiers. The small workload uses
+> sample 95 at resolution 8 (243 vertices / 384 triangles), 30 frames; existing
+> scene parameters and sample 95's default resolution remain unchanged.
+> `--quick` means three frames, not reduced mesh size or memory consumption.
+> Samples/main `77f4341` restores shared headless reporting from historical
+> `8701983`, including sample 6's viewer-free path, adds sample 95 reporting,
+> and ensures samples 89/93 read final observables at the requested last frame.
+> The parent gitlink follows the pushed samples commit.
+>
+> `scripts/run_benchmark.py validate` checks actual declared files and Python
+> syntax without importing GPU dependencies. Repository Contracts initializes
+> only the pinned samples submodule and runs this check. Runtime results must
+> contain the requested completed frame sequence and finite non-negative times;
+> missing/malformed results fail even if the child exits zero, retaining raw
+> logs, child status and validation errors. Runtime/input fingerprints remain
+> outside frame timing. No native solver or material implementation changed.
+>
+> Validation: 67 repository script tests passed; all five registered workloads
+> passed three-frame GPU smoke runs. The small default 30-frame workload and an
+> 11-frame MAS run also passed, with completion/convergence, no iteration-limit
+> hits and stable pre/post runtime/input hashes. These are execution checks,
+> not a new performance baseline or speedup claim. Zero-byte/API/workflow-pin
+> checks and both repositories' diff checks passed. Ignored evidence:
+> `output/benchmark-runs/`, `output/benchmark-*-smoke.log`,
+> `output/benchmark-small-full.log`, `output/benchmark-mas-eleven.log`,
+> `output/benchmark-repository-tests.log`. No native rebuild was needed.
+
+> **PR #502 Eigen 5 header dependency (2026-10-20)**: Linux XMake uses Eigen
+> 5.0.1 and caught the BW formula header relying on callers to include
+> `Eigen/Geometry` before using `Vector3::cross`. Add that direct dependency
+> and include the formula header first in its regression test. A standalone
+> NVCC translation unit with Eigen 5.0.1 reproduces the two CI cross-product
+> errors before the fix and compiles/runs after it. The material equations and
+> API are unchanged. The incremental Release rebuild passes; the actual backend
+> formula tests pass 2 cases / 144 assertions, and all 10 focused Python cases
+> (including both CUDA trajectories) pass. Evidence:
+> `output/anisotropy-eigen5-{before,after,formulas,python}.log`.
+
+> **Directional Baraff-Witkin cloth (2026-10-20)**: UID 819 now has an additive
+> three-modulus overload: independent a/b stretch plus shear. Old one/two-modulus
+> calls, keywords and defaults remain supported; the Python addition is
+> keyword-only. Ka is stored in legacy `lambda`, optional Kb in
+> `stretch_stiffness_b`, and Kg in `mu`. Absence of Kb follows each triangle's
+> lambda without creating an attribute; old-API reapplication removes the
+> override. Generic scene serialization preserves both layouts. CUDA energy,
+> gradient and projected Hessian use Ka/Kb separately. Full thickness remains
+> 2r for stretch; shear has no extra thickness factor; bending is unchanged.
+> Axes remain canonical in the existing triangle rest frame. E/nu pairs retain
+> the old coefficient conversion, without adding transverse Poisson coupling,
+> UV/fiber input or separate cubic rates. Blender still exposes shared stretch.
+>
+> Sample `95_anisotropic_cloth` uses procedural XY grids, pinned left/bottom
+> edges and equal top/right traction. It compares shared/a-stiff/b-stiff
+> materials with GUI controls, headless validation and JSON/NPZ output.
+> Samples commit `b70f322` was pushed directly to samples/main; the parent
+> submodule reference follows it.
+> On RTX 4090, 120 frames at dt=0.01 gave mean a/b strains:
+> shared 6.9538% / 6.9538%, a-stiff 0.5533% / 6.8852%, b-stiff
+> 6.8852% / 0.5533%; pin errors were zero. This is a dynamic material
+> comparison, not an equilibrium or performance benchmark.
+>
+> Validation: Release MSVC 19.39 / CUDA 12.4.131 / CPython 3.12 build passed.
+> Full core: 38 cases / 1288 assertions. Actual backend formula functions:
+> 2 cases / 144 assertions covering finite-difference gradients, independent
+> spectral projection of the Hessian, compression/extension, equal coefficients
+> and axis-specific response. Portable Python: 174 passed, 1 optional Warp
+> module skipped, 84 CUDA/example cases deselected. Two new CUDA trajectory
+> cases pass for both loaded axes, mixing old fallback, explicit equal
+> coefficients, reapplication and anisotropy in one scene. Parameter
+> independence does not imply uncoupled whole-mesh motion; trajectory equality
+> is asserted only for physically identical coefficient configurations.
+> Sample headless validation passes; GUI registration/callback/simulation
+> update passes with Polyscope's mock renderer (no visual-render claim).
+> CMake/XMake existing globs cover the added test; XMake was not run locally.
+> Generated stubs include the keyword-only overload; API parity remains
+> 43 classes / 40 initializers. Evidence: `output/anisotropy-*.log`;
+> sample data: `libuipc-samples/output/examples/95_anisotropic_cloth/`.
+
+> **Full elastic cloth bending review (2026-10-19)**: traced formula-based
+> material assignment through reference geometry, signed dihedral angles,
+> unique interior-edge stencils and CUDA energy/derivative assembly. Physical
+> energy is `sum E_b*h_e^3*L0_e^2/[8*(1-nu_b^2)*(A1_e+A2_e)]*delta_theta_e^2`,
+> with `h_e=r_i+r_j` from the shared edge endpoints. The geometric `h_bar=A/(3L0)`
+> is not material thickness. The solver adds `dt^2*U_b`; outer weight is 1 and
+> no area/volume factor is repeated. Energy/gradient are exact for this model;
+> the Newton Hessian clamps negative eigenvalues to zero. Rest angles may be
+> nonzero. The signed angle is acos plus a sign; the elastic difference is not
+> wrapped across +/-pi, and degenerate triangles are outside the smooth domain.
+> Added actual-function regression coverage for flat/curved rest hinges, both
+> fold signs, independent atan2 angle evaluation, rigid-motion invariance,
+> zero rest force and finite differences of all 12 gradient/Hessian coordinates.
+> Release backend tests pass 3 cases / 47 assertions; no additional coefficient
+> or derivative mismatch was found in the tested nondegenerate domain. Existing
+> CMake/XMake globs include the test changes. Evidence:
+> `output/bending-full-formula.log`; the complete formula, derivatives and scope
+> are maintained in `docs/specification/constitutions/discrete_shell_bending.md`.
+
+> **Stable Neo-Hookean calibration fix (2026-10-19)**: the requested follow-up
+> replaces the former log-barrier conversion with `mu=mu_L`,
+> `lambda=lambda_L+mu_L`, matching the unchanged SNK1 energy to physical input
+> moduli. Public C++ comments, Python help, specifications and current agent
+> records now describe the corrected behavior and migration. Reapplying writes
+> every cell; previously serialized coefficients retain their literal meaning.
+> The independent ElasticModuli validation issue A04 remains open.
+> Before the fix, new core tests failed 182/186 assertions and actual backend
+> stress/tangent tests failed 270/285 assertions. After a Release rebuild with
+> MSVC 19.39, CUDA 12.4.131 and CPython 3.12, core passes 37 cases / 1234 assertions;
+> the SNK1 and DSB backend host-formula tests pass 3 cases / 296 assertions.
+> SNK1 coverage includes all 9 derivative directions, the projected Hessian at
+> identity, zero rest stress, E=1e3..1e8 Pa, nu=-0.2..0.499, all three public
+> ElasticModuli factories, defaults and repeated application to multiple cells.
+> Native Python attributes plus the C++ stress finite-difference probe recover
+> E=100000 Pa with nu=0, 0.3, 0.49 and the 120000 Pa/0.49 native default.
+> API parity remains 43 classes / 40 initializers. Evidence:
+> `output/snh-{before,after}-{core,backend}.log`, `output/snh-after-native.json`.
+
+> **Stable Neo-Hookean material audit (2026-10-19, resolved by follow-up above)**: the user requested
+> inspection after the bending fix. UID 10 uses SNK1, but its frontend still
+> converts physical Lamé parameters using the old log-barrier model's
+> `mu=4*mu_L/3`, `lambda=lambda_L+5*mu_L/6`. Differentiating the active stress at
+> identity gives `dP=mu*(dF+dF^T)+(lambda-mu)*trace(dF)*I`; thus matching the
+> requested material requires `mu=mu_L`, `lambda=lambda_L+mu_L`. The current
+> shear stiffness is 4/3 of the input; input E=100000 Pa and nu=0.3 gives
+> effective E=124542.12 Pa, nu=0.214286. Native default 120000 Pa/0.49 gives
+> 159637.27 Pa/0.486622; Blender default 100000 Pa/0.49 gives 133031.06 Pa/0.486622.
+> Validation read actual pyuipc tetrahedral attributes, then central-differenced
+> `snk1::dEdF` from the current C++ header (host calls compiled by NVCC 12.4,
+> h=1e-6) for shear, axial and transverse tangents. All four input combinations
+> agree with the analytical mismatch; passing the proposed coefficients into
+> that same function recovers the intended tangents. P(I)=0 remains true.
+> Independent NumPy stress finite differences agree. Evidence is in
+> `output/stable-neo-hookean-material-audit.{py,json}` and
+> `output/stable-neo-hookean-tangent.cu`; compile helper/log use the prefix
+> `output/stable-neo-hookean-audit-build`.
+> ElasticModuli validation issue A04 was also reconfirmed: E<=0/NaN and nu=0.6
+> are accepted while valid nu=-0.5 is rejected. Blender's worker checks its
+> narrower positive-E/nonnegative-nu input domain. Solid stiffness and mass
+> use tetrahedral volume, with no extra collision-thickness factor.
+> This stage updates the specification, tutorial and agent records only;
+> Stable Neo-Hookean behavior and its input validation remain unchanged.
+
+> **Discrete Shells physical calibration (2026-10-19)**: formula-based bending
+> now uses `kappa=D/2=E*(2r)^3/[24*(1-nu^2)]` (N m), consistent with the backend
+> hinge energy `kappa*(3*L0^2/A)*delta_theta^2`. The per-edge overload delegates
+> to the same scalar helper after averaging endpoint radii. The full thickness
+> remains `2r`; raw coefficients and the backend energy are unchanged.
+> Blender previews/tooltips, Python help, public comments and maintained docs
+> follow the correction. Same-input formula-based scenes have half their former
+> bending energy/force; double bending E only to reproduce the former response.
+> Existing baked frames must be rebaked to reflect the new calibration.
+> Validation: the old source-matched runtime returned kappa=0.2 instead of 0.1
+> for E=288000 Pa, nu=0.2, r=0.01 m. After rebuilding Release with MSVC 19.39,
+> CUDA 12.4.131 and CPython 3.12, core passes 36 cases / 1048 assertions; the
+> CUDA-backend host formula tests pass 2 cases / 11 assertions, including actual
+> energy, angular derivative and curvature (0.01875 J, 0.15 N m, 0.6 N m at
+> delta_theta=0.25 and metric=3). All 54 portable Blender tests and the native
+> material integration script pass. API parity remains 43 classes/40 initializers.
+> Both build systems discover the added .cu regression through existing globs.
+> Evidence: `output/material-calibration-{build,core,backend,blender}.log`.
+
+> **Issue #498 Python stitch indices (2026-10-18)**: both
+> `SoftVertexStitch.create_geometry` bindings now accept contiguous `IndexT`
+> arrays with conversion owned at the binding boundary. This removes the
+> temporary Float-to-integer buffer behind a dangling `as_span_of` result.
+> C-contiguous normalization also handles sliced, reversed and Fortran-order
+> inputs safely; only changing the dtype would leave strided arrays exposed.
+> The shared span helper and native stitching implementation are unchanged.
+> Python help/generated stubs, the constitution specification and docs 06/09
+> describe the integer input and ownership contract.
+> Validation: before the fix, 22 of 40 new index-preservation cases failed on
+> the source-matched Windows runtime. After the incremental Release rebuild
+> (MSVC 19.39, CPython 3.12.7, NumPy 2.5.4), all 80 new CPU regression cases pass,
+> including both overloads/dtypes, 0-4096 pairs, repeated calls, contact-element
+> assignment, input mutation/release, eight layouts and invalid shapes. The
+> complete portable Python suite passes 166 tests, with one optional Warp
+> module skipped because Warp is absent and 82 CUDA/example cases deselected.
+> The issue's original reproduction passes all 32 combinations with no corrupt
+> indices or exceptions. Constitution API parity (43 classes/40 initializers),
+> generated int32 stub signatures, clang-format 18 and diff checks pass.
+> Build and installed pyuipc extension SHA-256 match:
+> `f1fd0af50ae400f07a7c77580eb582aa1f1c7ca0c22335e7f90a3bb9cd8ab3bf`.
+> Evidence: `output/issue498-{before,build,after,portable}.log` and
+> `output/issue498-{before,portable}.xml`. The build and isolated interpreter
+> reuse `output/issue499-build` and `output/issue499-venv`.
+
+> **Issue #499 external force activation (2026-10-18)**: FEM vertex forces
+> and ABD body forces now use `external_force/is_constrained`, enabled by
+> default by `apply_to(sc, force, enable=true)` (Python: `enable=True`). Explicit
+> false stores a disabled force. Reapplying resets the force and its mask on all
+> current vertices/instances, preserving the shared soft-constraint mask.
+> Update source animation code to toggle the dedicated attribute. The backend
+> only falls back to shared `is_constrained` for legacy geometry lacking the new
+> attribute; a present dedicated mask always wins. ABD now resizes active force
+> and index buffers to zero when the last force is disabled, preventing stale
+> acceleration. Headers, bindings/generated help, specifications, in-tree
+> examples and docs 01/04/05 are synchronized. New regression cases cover both
+> ABD overloads, soft constraints in either apply order, default force/gravity
+> equivalence, legacy masks and disable/re-enable in IPC and AL-IPC.
+> Validation: a fresh Release build with MSVC 19.39, CUDA 12.4.131 (sm_89)
+> and CPython 3.12 passed. The isolated `output/issue499-venv` runtime on RTX 4090
+> (driver 591.44) passed all 36 focused Python cases: 6 API, 28 new GPU, and 2
+> existing FEM buffer-drain/timer regressions. The 50-step BDF1 checks allow
+> 1 micrometer absolute residual (the gravity-only AL reference also shows
+> sub-micrometer lateral drift); the six-frame toggle checks retain 1e-7 m.
+> Core CTest (1040 assertions in 36 cases), 66 repository script tests, API parity,
+> zero-byte/workflow checks, generated stub inspection, clang-format 18 (10
+> changed C++/CUDA files), local document links and diff whitespace checks pass.
+> Build and installed CUDA DLL SHA-256 match:
+> `cd3ed187eb44e51938c54ccc842ec9e30a1fe64687efd754fa8cdda073dbe589`.
+> Evidence: `output/issue499-{configure,build,core-tests,tests}.log` and
+> `output/issue499-tests.xml`. No release or main merge was performed; the
+> pre-existing global Python installation was not replaced.
+
+> **Documentation drift repair (2026-10-18)**: active `.cursor` skills now
+> use named raw-CUDA kernels, cuda_tool diagnostics/views, existing owner
+> branch/commit policy, maintained formatter/build/test entry points and
+> valid skill links. Core/backend guides now match none pending mutations,
+> strict Contact/Subscene config, the four-symbol backend handshake and
+> XMake USD/VDB support. The older claims below that Ninja ignores compiler
+> flag changes or blocking streams do not synchronize with the legacy
+> default stream are incorrect; consult docs 05/08 for corrected guidance.
+> Historical experiment records are retained. No native implementation,
+> installed runtime, samples or performance baseline was changed. Validation:
+> 66 repository tests, 12 skill-structure checks with invocation metadata
+> preserved, local instruction/agent-document links, and `git diff --check`.
+
+> **Performance baseline preparation (2026-10-03)**: the owner selected the fourth
+> audit-follow-up stage and deferred correctness/interface/frontend remediation.
+> Baseline native source is `9c748a75`. Existing samples edits (88 material stiffness;
+> 93 AL/K_min) remain untouched. A clean detached samples `ecad2ca` worktree is at
+> `output/perf-2026-10-03/samples`. The canonical runner supports
+> `--samples-directory`, records the selected revision, and captures pre/post
+> package/native/input fingerprints outside the frame timing interval. Runtime
+> equality is never inferred from a source SHA or a failed fingerprint probe.
+> Release/CPython 3.14 rebuilding and installation completed with CUDA 13.2.51.
+> Build output, installed backend, and the frozen `output/perf-2026-10-03/runtime-baseline`
+> package share CUDA DLL SHA-256 `37d68c593c519d9549a38a80519040365bebb24d7eed0b40479b5900493436d3`.
+> Validation: 66 repository tests, 54 Blender portable tests, 80 native-package
+> portable Python tests (one skip, 54 deselected), 13 benchmark-harness tests on
+> Python 3.12, and four canonical dry runs pass. A second incremental build exits
+> successfully with no remaining work. No GPU benchmark/test was started; the
+> owner will notify when the separate Unified_GIPC workload is finished.
+> GPU kernel changes, a new measured throughput baseline, and speedup claims
+> remain pending. Build metadata and a per-frame Timer diagnostic wrapper are
+> in `output/perf-2026-10-03/`; preserve this runtime snapshot for controlled A/B.
+
+> **Scoped PR #494 integration (2026-09-16)**: clean worktree
+> `output/pr494-integration`, branch `integration/pr-494-build-cleanup`.
+> The original `946e7ed1` history and the uninstall-policy clarification are
+> preserved by merge commits. Our follow-up retains isolated-build requirements
+> and shared stub generation, restores direct-CMake automatic dependency setup,
+> and removes the added XMake editable route/custom backend/version override.
+> It does not change the contributor's fork, native code or the installed runtime.
+> Local verification: 61 repository tests, 54 Blender portable tests and an actual
+> CPython 3.14 stub-generation run (12 files) pass. No native rebuild/reinstall
+> was necessary for that generator check. CI/main merge status is recorded in
+> the integration PR; do not squash/rebase away the original PR head ancestry.
+> The first Linux CI run exposed only diagnostic line wrapping in a new negative
+> test assertion. Error-text checks normalize whitespace; nonzero exit status,
+> installer invocation and the missing-module behavior remain asserted.
+
+> **Uninstall-first policy clarified (2026-09-16)**: the owner explicitly requires
+> the existing early removal of old `pyuipc` in the build/package workflow. This is
+> intentional behavior, not a defect or a reason to reject PR #494. The audit's
+> contrary recommendation is withdrawn; A03 now covers only the independent
+> staging/source-directory aliasing hazard. The rule, packaging guide, audit and
+> roadmap are corrected. No implementation, installation or PR state was changed.
+
 > **Project/API/frontend audit, documentation only (2026-09-11)**: review baseline
 > `4757859ce69c039a4146fcd574e9c59484a31a87`; findings and source/evidence links are
 > in [14-project-audit.md](14-project-audit.md). The source, kernels, addon, build
@@ -7,7 +463,7 @@
 > rounding is explicitly excluded as a defect; do not revive fixed-order work.
 > Reproductions include BDF2 nonzero-velocity startup, facade owner retention,
 > Poisson validation, unsupported FEM MeshDoctor success and ignored Curve
-> modifiers. Post-build destructive paths and manual artifact selection were
+> modifiers. Staging/source-path aliasing and manual artifact selection were
 > checked from source only; no destructive build or publication was attempted.
 > Validation: 49 repository + 54 Blender portable tests, 128 native Python tests
 > (Warp skipped, six examples excluded), common/core/geometry/CUDA binaries and
@@ -1575,3 +2031,21 @@ regression).
   repository contracts 48/48, portable Python tests 80 passed / 1 skipped, the
   real Python 3.14 CUDA doctor probe, and the complete documentation build all
   passed.
+# BVH scene-bounds contribution preparation (2026-10-18)
+
+The focused scene-bounds fix was prepared against `ac89e100`. Bounds initialization is ordered before the reduction, inactive
+lanes participate with neutral values, and signed zero uses IEEE sign-bit
+ordering. The three BVH variants have a shared CPU bounds oracle. This is a
+correctness prerequisite for matched optimization comparisons; validation is
+recorded separately from historical performance results.
+
+# CUDA test-oracle correction (2026-10-18)
+
+The LBVH point-query CPU oracle returned an Eigen cast expression referring
+to a destroyed temporary. A host-only AddressSanitizer reproduction reports
+stack-use-after-scope. Returning a concrete `Vector3` fixes the lifetime;
+the existing bunny section then matches 101,802 CPU/GPU point candidates.
+No BVH implementation or overlap predicate changed. This is a test-only
+correction: no production tolerance, algorithm, graph mode or parallel
+accumulation order was changed.
+

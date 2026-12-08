@@ -4,6 +4,10 @@ Headers: `include/uipc/constitution/`; implementations: `src/constitution/`; mat
 
 ## Basic Mechanisms
 
+New models must follow the [forward and adjoint requirements](../docs/development/index.md#adding-a-constitution).
+The [binding reference](../docs/specification/differentiable_parameters.md)
+states which model inputs participate in the CUDA adjoint.
+
 - Base classes `IConstitution` / `Constitution` (`constitution.h`); constraint base class `Constraint` (`constraint.h`).
 - Unified usage: `constitution.apply_to(geometry, params...)` — writes the UID into `meta().create<U64>(builtin::constitution_uid)` and writes parameters into vertex/instance attributes. The backend claims geometries by UID.
 - **UID convention**: official `[0, 2^32-1]`, user-defined `[2^32, 2^64-1]`. Registration lives in `include/uipc/builtin/constitution_uid_collection.h` plus `constitution_uid_auto_register.h`; there is no `constitution_uid.h`.
@@ -32,16 +36,37 @@ Vertex positions are the DOFs; Empty/Particle/ARAP/SNH/HookeanSpring etc. all in
 | Header | Description |
 |---|---|
 | `empty.h` | UID 0, no shape-preservation energy, mass only; more stable and faster when driven entirely by constraints |
-| `stable_neo_hookean.h` | Stable Neo-Hookean tetrahedral elasticity, `ElasticModuli::youngs_poisson(E, nu)`. **Since 2026-08-24 this is Stiff-GIPC's SNK1 verbatim** (energy `0.5μ(Ic-3) + 0.5λ(J-1-μ/λ)²`, gradient `μF + (λ(J-1)-μ)·cof(F)`, and the analytic SPD-projected Hessian — twist/flip eigensystem from `math::qr_svd` + a 3×3 direct eigensolve, clamp-and-rebuild; replaces the SymEigen-generated SNH (`0.5λ(J-α)²+0.5μ(Ic-3)-0.5μ·log(Ic+1)`, α=1+0.75μ/λ) + generic 9×9 `make_spd` EVD). The Wilkinson shift transfers its sign with an explicit `T`-precision branch (`sign(0)=+1`) so float CUDA paths never enter a standard-library sign-copy overload. The historical controlled A/B measured case-88 297→266 ms/frame and case-89 PCG 213→77/solve; use the 2026-09-01 cross-domain record for current absolute timings. |
+| `stable_neo_hookean.h` | Stable Neo-Hookean tetrahedral elasticity, `ElasticModuli::youngs_poisson(E, nu)`. **Since 2026-08-24 this is Stiff-GIPC's SNK1 verbatim** (energy `0.5μ(Ic-3) + 0.5λ(J-1-μ/λ)²`, gradient `μF + (λ(J-1)-μ)·cof(F)`, and the analytic SPD-projected Hessian — twist/flip eigensystem from `math::qr_svd` + a 3×3 direct eigensolve, clamp-and-rebuild; replaces the SymEigen-generated SNH (`0.5λ(J-α)²+0.5μ(Ic-3)-0.5μ·log(Ic+1)`, α=1+0.75μ/λ) + generic 9×9 `make_spd` EVD). The Wilkinson shift transfers its sign with an explicit `T`-precision branch (`sign(0)=+1`) so float CUDA paths never enter a standard-library sign-copy overload. The historical controlled A/B measured case-46 297→266 ms/frame and case-47 PCG 213→77/solve; use the 2026-09-01 cross-domain record for current absolute timings. |
 | `arap.h` | ARAP energy |
 | `particle.h` | Mass point (no elasticity) |
 | `hookean_spring.h` | Axial density $\psi=\frac{\kappa}{2}((L-L_0)/L_0)^2$; physical edge energy multiplies by $\pi r^2L_0$ for a uniform positive radius |
 | `neo_hookean_shell.h` | 2D Neo-Hookean shell |
 | `baraff_witkin_shell.h` | Compatibility include for the historical header name; forwards to the implemented `StrainLimitingBaraffWitkinShell` API below |
-| `strain_limiting_baraff_witkin.h` | Implemented `StrainLimitingBaraffWitkinShell` with independent stretch/shear `(E,ν)` pairs and `strain_rate`. The stored `thickness=r` is one-sided: stretch is `E_s·(2r)/(1-ν_s²)` while shear remains the independently calibrated 2D coefficient `E_sh/(2(1+ν_sh))`; both energies use triangle rest area. |
-| `discrete_shell_bending.h` | Discrete Shells hinge energy `κ(L₀/h̄)(θ-θ̄)²`, with `L₀/h̄=3L₀²/(A₁+A₂)` and no second area multiplier. Raw `apply_to(sc,κ)` writes κ directly. The formula overload reads one-sided vertex radius `r`, averages it per edge, and writes `κ=E·(2r)³/(12(1-ν²))`. |
+| `strain_limiting_baraff_witkin.h` | `StrainLimitingBaraffWitkinShell`: legacy shared-stretch APIs plus independent a/b/shear `(E,ν)` pairs. Each directional stretch is `E_i·(2r)/(1-ν_i²)`; shear remains `E_sh/(2(1+ν_sh))`. Energy uses rest area and a shared `strain_rate`. The nu inputs tune coefficients, not transverse Poisson response. |
+| `discrete_shell_bending.h` | Discrete Shells hinge energy `κ(L₀/h̄)(θ-θ̄)²`, with `L₀/h̄=3L₀²/(A₁+A₂)` and no second area multiplier. Raw `apply_to(sc,κ)` writes κ directly. The formula overload reads one-sided vertex radius `r`, averages it per edge, and writes `κ=D/2=E·(2r)³/(24(1-ν²))` (N m). Corrected 2026-10-19: earlier formula-based scenes were twice as stiff; raw coefficients are unchanged. |
 | `strain_plastic_discrete_shell_bending.h` / `stress_plastic_discrete_shell_bending.h` | Shell bending with strain/stress plasticity |
 | `kirchhoff_rod_bending.h` | Kirchhoff rod bending |
+
+**SNK1 material calibration corrected (2026-10-19):** `StableNeoHookean::apply_to`
+stores `mu=mu_L` and `lambda=lambda_L+mu_L`, matching the active backend's
+small-strain response to the supplied physical E/nu or Lamé pair. The former
+log-barrier mapping incorrectly made shear 4/3 as stiff and shifted E/nu.
+Core regressions cover all ElasticModuli factories and reapplication; backend
+tests compare all nine stress-tangent directions and the projected Hessian at
+identity with physical Hooke's law. Defaults and migration are in the
+[specification](../docs/specification/constitutions/stable_neo_hookean.md).
+The separate native ElasticModuli domain-validation issue remains open.
+
+**Complete elastic bending energy checked (2026-10-19):** on a manifold mesh,
+sum `E_b*h_e^3*L0_e^2/[8*(1-nu_b^2)*(A1_e+A2_e)]*(theta_e-theta0_e)^2`
+over interior edges, where `h_e=r_i+r_j` uses the shared edge endpoints.
+All geometry weights and rest angles are fixed reference values; `h_bar=A/(3L0)`
+is a reference mesh height parameter, not material thickness. The solver adds
+`dt^2*U_b`, with no extra area/volume factor; only its Hessian is projected PSD.
+Actual-function finite differences pass for flat/curved rest hinges and both
+fold signs. The signed-angle difference is not wrapped across +/-pi; the
+formula assumes nondegenerate triangles and a consistent angle branch.
+See the [full specification](../docs/specification/constitutions/discrete_shell_bending.md).
 
 ### ABD and ABD Joints (joint axes defined by `linemesh` edges; multi-instance API supports `geo_slots + instance_id + strength_ratio`)
 | Header | Description |
@@ -81,6 +106,24 @@ the earlier unbound-motor statement is obsolete.
 |---|---|
 | `finite_element_external_force.h` | FEM external force (additional) |
 | `conversion.h` | Utilities such as rigid-body → affine-body conversion |
+
+## Body and vertex external forces
+
+`FiniteElementExternalForce` (UID 671, `vertices`) and
+`AffineBodyExternalBodyForce` (UID 666, `instances`) use
+`apply_to(sc, force, enable=true)` (Python: `enable=True`). Each call fills the
+force and its dedicated `external_force/is_constrained` mask. Forces are enabled
+by default; `enable=false` stores a disabled force for later Animator activation.
+The shared `is_constrained` mask is neither created nor modified by these APIs,
+so soft position/transform constraints remain independent in either apply order.
+
+Migrate force animation from `is_constrained` to `external_force/is_constrained`.
+The CUDA backend falls back to the shared mask only for legacy geometries without
+the new attribute. A present dedicated mask always wins, even when all entries
+are zero. Reapplying upgrades legacy geometry using the explicit `enable` value.
+Both FEM and ABD drain active device force buffers when every force is disabled.
+See the [FEM specification](../docs/specification/constitutions/finite_element_external_force.md)
+and [ABD specification](../docs/specification/constitutions/affine_body_external_force.md).
 
 ## Usage Notes
 

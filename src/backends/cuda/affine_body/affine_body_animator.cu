@@ -1,3 +1,28 @@
+/*
+ * NVIDIA contributions: side-stream launches and one-warp launch shapes of the
+ * animator constraints.
+ *
+ * The NVIDIA notice applies to the contributions described above, not to the
+ * pre-existing libuipc or other contributors' code.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #include <affine_body/affine_body_animator.h>
 #include <affine_body/affine_body_constraint.h>
 #include <uipc/builtin/attribute_name.h>
@@ -120,6 +145,12 @@ void AffineBodyAnimator::Impl::step()
         constraint->step(info);
     }
 
+    refresh_extents();
+}
+
+void AffineBodyAnimator::Impl::refresh_extents()
+{
+
     span<IndexT> constraint_energy_counts = constraint_energy_offsets_counts.counts();
     span<IndexT> constraint_gradient_counts = constraint_gradient_offsets_counts.counts();
     span<IndexT> constraint_hessian_counts = constraint_hessian_offsets_counts.counts();
@@ -140,23 +171,47 @@ void AffineBodyAnimator::Impl::step()
     constraint_hessian_offsets_counts.scan();
 }
 
+void AffineBodyAnimator::refresh_extents()
+{
+    m_impl.refresh_extents();
+}
+
+span<const AffineBodyAnimator::AnimatedGeoInfo> AffineBodyAnimator::geometries(U64 uid) const
+{
+    const auto found = m_impl.uid_to_constraint_index.find(uid);
+    UIPC_ASSERT_THROW(found != m_impl.uid_to_constraint_index.end(),
+                      "Unknown affine constraint UID {}",
+                      uid);
+    const auto [offset, count] = m_impl.constraint_geo_info_offsets_counts[found->second];
+    return span<const AnimatedGeoInfo>{m_impl.anim_geo_infos}.subspan(offset, count);
+}
+
 void AffineBodyAnimator::compute_energy(ABDLineSearchReporter::ComputeEnergyInfo& info)
 {
     Float dt = m_impl.dt_attr->view()[0];
     for(auto constraint : m_impl.constraints.view())
     {
-        ComputeEnergyInfo this_info{&m_impl, constraint->m_index, dt, info.energies()};
+        ComputeEnergyInfo this_info{
+            &m_impl, constraint->m_index, dt, info.energies(), info.side_streams()};
         constraint->compute_energy(this_info);
     }
 }
 
 void AffineBodyAnimator::compute_gradient_hessian(ABDLinearSubsystem::AssembleInfo& info)
 {
+    // Body constraints are short producers: none leads.
+    if(!info.launches(false))
+        return;
     Float dt = m_impl.dt_attr->view()[0];
     for(auto constraint : m_impl.constraints.view())
     {
-        ComputeGradientHessianInfo this_info{
-            &m_impl, constraint->m_index, dt, info.gradients(), info.hessians(), info.gradient_only()};
+        ComputeGradientHessianInfo this_info{&m_impl,
+                                             constraint->m_index,
+                                             dt,
+                                             info.gradients(),
+                                             info.hessians(),
+                                             info.gradient_only(),
+                                             info.side_streams()};
         constraint->compute_gradient_hessian(this_info);
     }
 }

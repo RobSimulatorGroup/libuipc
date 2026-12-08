@@ -148,6 +148,17 @@ UIPC_GENERIC Vector12 transform_to_q(const Matrix4x4& trans)
 
     return q;
 }
+UIPC_GENERIC Vector12i transform_indices_to_q(const Matrix4x4i& transform)
+{
+    Vector12i q;
+    q.segment<3>(0) = transform.block<3, 1>(0, 3);
+    q.segment<3>(3) = transform.block<1, 3>(0, 0).transpose();
+    q.segment<3>(6) = transform.block<1, 3>(1, 0).transpose();
+    q.segment<3>(9) = transform.block<1, 3>(2, 0).transpose();
+
+    return q;
+}
+
 
 UIPC_GENERIC Matrix4x4 q_v_to_transform_v(const Vector12& q)
 {
@@ -206,7 +217,8 @@ UIPC_GENERIC Vector12 torque_to_F(Float tau, const Vector3& e, const Vector12& q
         return Vector12::Zero();
     }
 
-    Matrix3x3 A_inv_T = A.inverse().transpose();
+    Matrix3x3 A_inv   = A.inverse();
+    Matrix3x3 A_inv_T = A_inv.transpose();
     Matrix3x3 FA      = (0.5 * tau) * skew(e) * A_inv_T;
 
     Vector12 F      = Vector12::Zero();

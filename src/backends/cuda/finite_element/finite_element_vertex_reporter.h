@@ -39,6 +39,13 @@ class FiniteElementVertexReporter final : public VertexReporter
     virtual U64  get_uid() const noexcept override;
 
   private:
+    bool do_dump(DumpInfo& info) override;
+    bool do_try_recover(RecoverInfo& info) override;
+    void do_apply_recover(RecoverInfo& info) override;
+
     Impl m_impl;
+    bool m_recovered_update        = false;
+    bool m_memory_dump_update      = false;
+    bool m_has_memory_dump_update  = false;
 };
 }  // namespace uipc::backend::cuda

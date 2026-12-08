@@ -2,9 +2,11 @@
 #include <backends/common/sim_system_auto_register.h>
 #include <backends/common/sanity_checker_auto_register.h>
 #include <backends/common/module.h>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <uipc/backend/engine_create_info.h>
+#include <uipc/backend/visitors/world_visitor.h>
 #include <backends/common/backend_path_tool.h>
 #include <algorithm>
 #include <vector>
@@ -57,6 +59,11 @@ void SimEngine::build_systems()
     }
 
     m_system_collection.build_systems();
+}
+
+void SimEngine::destroy_systems() noexcept
+{
+    m_system_collection.clear();
 }
 
 void SimEngine::dump_system_info() const
@@ -137,88 +144,91 @@ std::string_view SimEngine::workspace() const noexcept
 }
 
 static constexpr std::string_view dump_file_name = "state";
-static constexpr std::string_view dump_file_ext  = "json";
 
 static bool find_max_dump_frame(std::string_view path, SizeT& max_frame)
 {
     namespace fs = std::filesystem;
-
-    bool found = false;
-    max_frame  = 0;
-
-    for(auto& p : fs::directory_iterator(path))
+    std::error_code ec;
+    bool            found = false;
+    max_frame             = 0;
+    for(fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
     {
-        if(p.is_regular_file())
+        if(!it->is_regular_file(ec))
+            continue;
+        const auto                 name = it->path().filename().string();
+        const std::string_view     file{name};
+        constexpr std::string_view prefix = "state.", suffix = ".json";
+        if(!file.starts_with(prefix) || !file.ends_with(suffix)
+           || file.size() <= prefix.size() + suffix.size())
+            continue;
+        const auto digits =
+            file.substr(prefix.size(), file.size() - prefix.size() - suffix.size());
+        if(digits.size() > 1 && digits.front() == '0')
+            continue;
+        SizeT frame;
+        auto [next, error] =
+            std::from_chars(digits.data(), digits.data() + digits.size(), frame);
+        if(error == std::errc{} && next == digits.data() + digits.size())
         {
-            std::string file_name       = p.path().filename().string();
-            SizeT       file_name_begin = file_name.find(dump_file_name);
-            if(file_name_begin == std::string::npos)
-                continue;
-            SizeT frame_str_begin = file_name_begin + dump_file_name.size() + 1;  // +1 for the dot
-            SizeT frame_str_end = file_name.find(fmt::format(".{}", dump_file_ext));
-            if(frame_str_end == std::string::npos)
-                continue;
-
-            auto frame_str =
-                file_name.substr(frame_str_begin, frame_str_end - frame_str_begin);
-
-            SizeT frame = std::stoull(frame_str);
-
-            if(!found)
-            {
-                found     = true;
-                max_frame = frame;
-            }
-            else
-            {
-                max_frame = std::max(max_frame, frame);
-            }
+            max_frame = std::max(max_frame, frame);
+            found     = true;
         }
     }
-
-    return found;
+    return !ec && found;
 }
 
 
 bool SimEngine::do_dump()
 {
-    auto path = dump_path(UIPC_RELATIVE_SOURCE_FILE);
-
-    BackendPathTool tool{workspace()};
-    auto            current_frame = frame();
-    auto            backend_name  = tool.backend_name();
-
-    // 1. Dump SimEngine
+    if(!m_world_visitor)
+        return false;
+    namespace fs                 = std::filesystem;
+    const auto     current_frame = frame();
+    const fs::path marker = fs::path(dump_path(UIPC_RELATIVE_SOURCE_FILE))
+                            / fmt::format("{}.{}.json", dump_file_name, current_frame);
+    const fs::path pending =
+        marker.parent_path() / fmt::format("pending-checkpoint.{}", current_frame);
+    // A visible state.<frame>.json identifies a completed checkpoint. A
+    // failed overwrite must not advertise a mixture of old and new buffers.
+    try
     {
-        Json j       = Json::object();
-        j["frame"]   = current_frame;
-        j["backend"] = backend_name;
-
-        // 1.1 Write to dump file
-        bool success = true;
-        try
-        {
-            std::ofstream file(fmt::format("{}{}.{}.json", path, dump_file_name, current_frame));
-            file << j.dump(4);
-        }
-        catch(std::exception e)
-        {
-            logger::error("Failed to write to dump file. Reason: {}", e.what());
-            success = false;
-        }
-
-        if(!success)
+        if(fs::exists(marker) && !fs::is_regular_file(marker))
+            return false;
+        std::ofstream file(pending, std::ios::trunc);
+        if(!file)
+            return false;
+        BackendPathTool tool{workspace()};
+        auto&           config   = world().scene().config();
+        Json            metadata = {{"frame", current_frame},
+                                    {"backend", tool.backend_name()},
+                                    {"integrator",
+                                     config.find<std::string>("integrator/type")->view()[0]},
+                                    {"dt", config.find<Float>("dt")->view()[0]},
+                                    {"vertex_update_flags", true}};
+        file << metadata.dump(4);
+        file.close();
+        if(!file)
             return false;
 
+        fs::remove(marker);
+        if(!dump_system_state(metadata))
+            return false;
+        fs::rename(pending, marker);
+        return true;
     }
-
-    return dump_system_state(Json::object());
+    catch(const std::exception& e)
+    {
+        logger::error("Failed to save checkpoint {}: {}", current_frame, e.what());
+        return false;
+    }
 }
 
 bool SimEngine::do_dump_memory()
 {
+    if(!m_world_visitor)
+        return false;
     m_has_memory_dump = false;
-    const Json config = {{"memory_only", true}};
+    const Json config = {{"memory_only", true}, {"vertex_update_flags", true}};
     if(!dump_system_state(config))
         return false;
     m_memory_dump_frame = frame();
@@ -266,6 +276,8 @@ void SimEngine::do_init(core::internal::World& w)
 
 bool SimEngine::do_recover(SizeT dst_frame)
 {
+    if(!m_world_visitor)
+        return false;
     auto            path = dump_path(UIPC_RELATIVE_SOURCE_FILE);
     BackendPathTool tool{workspace()};
 
@@ -292,6 +304,7 @@ bool SimEngine::do_recover(SizeT dst_frame)
             fmt::format("{}{}.{}.json", path, dump_file_name, try_recover_frame);
     }
 
+    Json metadata;
     // 2. Check if the dump file is valid
     {
         std::ifstream ifs(dump_file_path);
@@ -301,36 +314,16 @@ bool SimEngine::do_recover(SizeT dst_frame)
             return false;
         }
 
-        Json j;
+        metadata      = Json::parse(ifs, nullptr, false);
+        const auto& j = metadata;
+        if(!j.is_object() || !j.contains("frame") || !j["frame"].is_number_unsigned()
+           || !j.contains("backend") || !j["backend"].is_string())
         {
-            std::ifstream ifs(dump_file_path);
-            if(!ifs)
-            {
-                logger::info("No dump file {} found, so skip recovery.", dump_file_path);
-                return false;
-            }
-            ifs >> j;
-        }
-
-        bool        has_error   = false;
-        SizeT       check_frame = ~0ull;
-        std::string check_backend_name;
-        try
-        {
-            check_frame        = j["frame"].get<SizeT>();
-            check_backend_name = j["backend"].get<std::string>();
-        }
-        catch(std::exception e)
-        {
-            has_error = true;
-            logger::info("Failed to retrieve data from state.json when recovering, so skip. Reason: {}",
-                         e.what());
-        }
-        if(has_error)
-        {
-            logger::info("Failed to recover from dump file {}, so skip recovery.", dump_file_path);
+            logger::warn("Invalid checkpoint metadata in {}", dump_file_path);
             return false;
         }
+        const auto check_frame        = j["frame"].get<U64>();
+        const auto check_backend_name = j["backend"].get<std::string>();
         if(check_frame != try_recover_frame)
         {
             logger::info("Frame mismatch when recovering, so skip recovery. try={}, record={}",
@@ -348,7 +341,7 @@ bool SimEngine::do_recover(SizeT dst_frame)
     }
 
     const bool all_success =
-        recover_system_state(try_recover_frame, Json::object());
+        recover_system_state(try_recover_frame, metadata);
 
     if(all_success)
     {
@@ -360,6 +353,8 @@ bool SimEngine::do_recover(SizeT dst_frame)
 
 bool SimEngine::do_recover_memory(SizeT dst_frame)
 {
+    if(!m_world_visitor)
+        return false;
     if(!m_has_memory_dump || dst_frame != m_memory_dump_frame)
     {
         logger::warn("No in-memory dump for frame {} (cached frame={}).",
@@ -368,7 +363,7 @@ bool SimEngine::do_recover_memory(SizeT dst_frame)
         return false;
     }
 
-    const Json config = {{"memory_only", true}};
+    const Json config = {{"memory_only", true}, {"vertex_update_flags", true}};
     return recover_system_state(dst_frame, config);
 }
 

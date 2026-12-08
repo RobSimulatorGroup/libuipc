@@ -13,7 +13,12 @@ includes("common")
 includes("core")
 includes("geometry")
 includes("sanity_check")
+if has_config("usd") then
+    includes("usd")
+end
 if has_config("backend_cuda") then
+    includes("diff_local")
+    includes("diff_sim")
     includes("backends")
     includes("sim_case")
     includes("regression")
