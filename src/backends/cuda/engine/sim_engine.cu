@@ -1,6 +1,33 @@
+/*
+ * NVIDIA contributions: frame statistics of active-set and
+ * trajectory-candidate reuse.
+ *
+ * The NVIDIA notice applies to the contributions described above, not to the
+ * pre-existing libuipc or other contributors' code.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #include <sim_engine.h>
+#include <time_integrator/time_integrator_manager.h>
 #include <uipc/common/log.h>
 #include <cuda_tool/cuda_tool.h>
+#include <cuda_tool/cub.h>
 #include <kernel_cout.h>
 #include <backends/common/module.h>
 #include <global_geometry/global_vertex_manager.h>
@@ -42,15 +69,23 @@ SimEngine::SimEngine(EngineCreateInfo* info)
         auto device_id = info->config["gpu"]["device"].get<IndexT>();
 
         // get gpu device count
-        int device_count;
+        int device_count = 0;
         CUDA_TOOL_CHECK(cudaGetDeviceCount(&device_count));
-        if(device_id >= device_count)
+        if(device_count <= 0)
         {
-            UIPC_WARN_WITH_LOCATION("Cannot find device with id {}. Using device 0 instead.",
-                                    device_id);
+            throw SimEngineException("No CUDA-capable device found.");
+        }
+        if(device_id < 0 || device_id >= device_count)
+        {
+            UIPC_WARN_WITH_LOCATION("Invalid device id {} (available range: [0, {})). Using device 0 instead.",
+                                    device_id,
+                                    device_count);
 
             device_id = 0;
         }
+
+        CUDA_TOOL_CHECK(cudaSetDevice(device_id));
+        m_device_id = static_cast<int>(device_id);
 
         cudaDeviceProp prop;
         CUDA_TOOL_CHECK(cudaGetDeviceProperties(&prop, device_id));
@@ -77,12 +112,24 @@ SimEngine::SimEngine(EngineCreateInfo* info)
 
 SimEngine::~SimEngine()
 {
+    activate_device();
     cuda_tool::wait_device();
+    // Destroy all SimSystems (and their FrameHistory/device buffers) before
+    // releasing CUB scratch buffers and trimming the pool back to CUDA.
+    destroy_systems();
+    cuda_tool::release_current_device_cub_workspaces();
+    cuda_tool::trim_device_buffer_pool();
 
     // remove the sync callback
     cuda_tool::Debug::set_sync_callback(nullptr);
 
     logger::info("Cuda Backend Shutdown Success.");
+}
+
+void SimEngine::activate_device() const noexcept
+{
+    if(m_device_id >= 0 && cudaSetDevice(m_device_id) != cudaSuccess)
+        (void)cudaGetLastError();
 }
 
 SimEngineState SimEngine::state() const noexcept
@@ -144,6 +191,8 @@ void SimEngine::reset_frame_stats()
     m_frame_last_line_search_alpha   = 1.0;
     m_frame_last_ccd_toi             = 1.0;
     m_frame_last_cfl_alpha           = 1.0;
+    m_frame_active_set_reused        = false;
+    m_frame_trajectory_reuses        = 0;
 }
 
 Json SimEngine::do_frame_stats() const
@@ -163,6 +212,8 @@ Json SimEngine::do_frame_stats() const
     stats["last_line_search_alpha"]   = m_frame_last_line_search_alpha;
     stats["last_ccd_toi"]             = m_frame_last_ccd_toi;
     stats["last_cfl_alpha"]           = m_frame_last_cfl_alpha;
+    stats["active_set_reused"]        = m_frame_active_set_reused;
+    stats["trajectory_reuses"]        = m_frame_trajectory_reuses;
     return stats;
 }
 
@@ -258,24 +309,26 @@ void SimEngine::dump_global_surface_pre_ccd(SizeT newton_iter)
 // Dump & Recover:
 namespace uipc::backend::cuda
 {
-bool SimEngine::do_dump(DumpInfo&)
+bool SimEngine::do_dump(DumpInfo& info)
 {
-    // Now just do nothing
-    return true;
+    activate_device();
+    return m_time_integrator_manager->matches_checkpoint(info.config());
 }
 
-bool SimEngine::do_try_recover(RecoverInfo&)
+bool SimEngine::do_try_recover(RecoverInfo& info)
 {
-    // Now just do nothing
-    return true;
+    activate_device();
+    return m_time_integrator_manager->matches_checkpoint(info.config());
 }
 
 void SimEngine::do_apply_recover(RecoverInfo& info)
 {
+    activate_device();
     // If success, set the current frame to the recovered frame
     m_current_frame = info.frame();
-    m_solver_diagnostics.frame = m_current_frame;
-    m_solver_diagnostics.stage = core::SolverPipelineStage::None;
+    reset_frame_stats();
+    m_solver_diagnostics.frame     = m_current_frame;
+    m_solver_diagnostics.stage     = core::SolverPipelineStage::None;
     m_solver_diagnostics.recovered = true;
 }
 

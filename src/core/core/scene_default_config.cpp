@@ -162,7 +162,7 @@ static SceneConfigContract make_scene_config_contract()
         {"src/backends/cuda/finite_element"},
         Json{{"enum", Json::array({"diag", "mas"})}});
     add("linear_system/use_cuda_graph",
-        IndexT{1},
+        IndexT{2},
         "integer",
         "Fused-PCG launch mode: plain, block replay, or a device-side loop.",
         {"src/backends/cuda/linear_system/linear_fused_pcg.cu"},
@@ -173,6 +173,12 @@ static SceneConfigContract make_scene_config_contract()
         "PCG iterations between host convergence checks.",
         {"src/backends/cuda/linear_system/linear_fused_pcg.cu"},
         Json{{"minimum", 1}});
+    add("linear_system/keep_preconditioner",
+        IndexT{0},
+        "integer",
+        "Opt-in, off by default: odd Newton iterations from the third on reuse the previous iteration's preconditioner (standard IPC only). This changes PCG's stopping threshold and can stop PCG and Newton early, losing accuracy such as the momentum of falling or stacked bodies; keep 0 unless the scene has been checked with both values.",
+        {"src/backends/cuda/linear_system/global_linear_system.cu"},
+        flag);
 
     add("line_search/max_iter",
         IndexT{8},
@@ -185,6 +191,12 @@ static SceneConfigContract make_scene_config_contract()
         "integer",
         "Log the energy contribution of every line-search reporter.",
         {"src/backends/cuda/line_search"},
+        flag);
+    add("line_search/cubic_refinement",
+        IndexT{0},
+        "integer",
+        "Opt-in, standard IPC pipeline only (AL-IPC ignores it and logs a warning): after a backtrack, also try the minimizer of a cubic fit of the energy along the step and keep the lower-energy accepted step.",
+        {"src/backends/cuda/line_search", "src/backends/cuda/engine/advance_ipc.cu"},
         flag);
 
     add("contact/enable",
@@ -339,6 +351,24 @@ static SceneConfigContract make_scene_config_contract()
         "Initialize differentiable-simulation state.",
         {"src/core/core/diff_sim.cpp", "src/backends/cuda"},
         flag);
+    add("diff_sim/linear_system/tol_rate",
+        Float{1e-14},
+        "number",
+        "Relative preconditioned-residual target for adjoint solves.",
+        {"src/backends/cuda/linear_system/global_linear_system.cu"},
+        Json{{"exclusiveMinimum", 0.0}, {"exclusiveMaximum", 1.0}});
+    add("diff_sim/linear_system/max_iter",
+        IndexT{30000},
+        "integer",
+        "Iteration limit for one frame adjoint solve.",
+        {"src/backends/cuda/linear_system/global_linear_system.cu"},
+        Json{{"minimum", 1}});
+    add("diff_sim/linear_system/use_cuda_graph",
+        IndexT{2},
+        "integer",
+        "Adjoint PCG execution: plain kernels, block replay, or conditional CUDA Graph.",
+        {"src/backends/cuda/linear_system/linear_fused_pcg.cu"},
+        Json{{"enum", Json::array({0, 1, 2})}});
 
     add("extras/debug/dump_surface",
         IndexT{0},

@@ -153,6 +153,11 @@ For an existing closed Blender surface:
 5. Set **Solid Young's Modulus (Pa)**, Poisson ratio, density and collision radius,
    then bake. The material is libuipc's 3D **Stable Neo-Hookean** model.
 
+The native Stable Neo-Hookean parameter mapping was corrected on 2026-10-19
+so its small-strain response matches the entered E/nu. Rebaking older scenes
+with the corrected runtime may change their deformation; see the
+[material specification](../specification/constitutions/stable_neo_hookean.md).
+
 The 0.0.28 wheel predates the native mesher API. **Generate Tetrahedra** requires a
 current source build installed into the external Python selected by Blender.
 After building this checkout with Python bindings, install its generated package
@@ -232,7 +237,7 @@ drivers, F-curve modifiers and bone parenting are currently rejected.
 | Robot Contact Friction | 0.8 | Nonnegative Coulomb coefficient against ordinary scene objects |
 
 Drives use `SoftTransformConstraint` and quasi-static links (`is_dynamic=0`),
-matching sample 87. Collision response may produce a small difference between
+matching sample 45. Collision response may produce a small difference between
 commanded and solved poses. The URDF joint tree supplies target kinematics;
 joint torques and actuator dynamics are not modeled by this interface.
 Internal robot collision can be disabled for assembled links, while collisions
@@ -240,8 +245,8 @@ with the table, cloth, bowl and grasped object remain enabled.
 
 For the same four-finger grasp as a focused standalone pyuipc program without
 Blender or baked caches, see
-[`94_robot_hand_grasp_apple`](https://github.com/spiriMirror/libuipc-samples/tree/main/examples/94_robot_hand_grasp_apple).
-It directly constructs the World, drives the sample-87 URDF links at every
+[`52_robot_hand_grasp_apple`](https://github.com/spiriMirror/libuipc-samples/tree/main/examples/forward/52_robot_hand_grasp_apple).
+It directly constructs the World, drives the sample-45 URDF links at every
 solver substep, and numerically verifies the free apple's carry and release.
 
 The imported collision meshes retain their closed solid components. Isolated
@@ -347,7 +352,7 @@ The cloth coefficients preserve the library's existing conventions:
 $$
 k_s = \frac{E_s(2r)}{1-\nu_s^2},\qquad
 k_{\mathrm{shear}} = \frac{E_{\mathrm{shear}}}{2(1+\nu_{\mathrm{shear}})},\qquad
-k_b = \frac{E_b(2r)^3}{12(1-\nu_b^2)}.
+k_b = \frac{E_b(2r)^3}{24(1-\nu_b^2)} = \frac{D}{2}.
 $$
 
 Each channel has its own Young's modulus and Poisson ratio; `r` is the one-sided
@@ -360,7 +365,9 @@ thickness. Refer to [cloth modeling](../tutorial/cloth.md) for the full model.
 
 Ordinary ABD bodies require one closed, connected surface with consistent face winding.
 Driven assemblies may contain several closed components in one rigid link.
-Inward global winding is normalized on export without changing vertex order.
+Export orients each separate outer shell outward while preserving vertex order.
+Nested shells retain their winding relative to their enclosing shell: an inward
+inner boundary subtracts a cavity, and an outward nested solid adds its volume.
 Fixed colliders may be open triangle surfaces and use fixed FEM vertices.
 Duplicate/degenerate triangles, non-manifold edges, loose vertices, invalid
 coordinates, singular transforms, and invalid pin groups are rejected.

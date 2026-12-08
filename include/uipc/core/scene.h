@@ -132,7 +132,21 @@ class UIPC_CORE_API Scene final
         void build_from(const AttributeCollection& ac)
             requires(!IsConst)
         {
-            m_attributes = ac;
+            if(ac.size() == 0)
+                return;
+            AttributeCollection defaults = m_attributes;
+            m_attributes                 = ac;
+            if(m_attributes.size() == defaults.size())
+            {
+                vector<string> missing;
+                for(const auto& name : defaults.names())
+                {
+                    if(!m_attributes.find(name))
+                        missing.push_back(name);
+                }
+                if(!missing.empty())
+                    m_attributes.copy_from(defaults, {}, missing);
+            }
         }
 
       private:

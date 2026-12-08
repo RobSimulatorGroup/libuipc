@@ -1,3 +1,27 @@
+/*
+ * NVIDIA contributions: line-search energy launch on the provided stream.
+ *
+ * The NVIDIA notice applies to the contributions described above, not to the
+ * pre-existing libuipc or other contributors' code.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #include <inter_primitive_effect_system/inter_primitive_constitution.h>
 #include <inter_primitive_effect_system/constitutions/soft_vertex_stitch_function.h>
 #include <uipc/builtin/attribute_name.h>
@@ -46,6 +70,7 @@ namespace
         cuda_tool::TripletMatrixView<Float, 3, 3> H3x3s,
         Float                                     dt,
         bool                                      gradient_only,
+        bool                                      project_hessian,
         int                                       n)
     {
         int I = blockIdx.x * blockDim.x + threadIdx.x;
@@ -81,6 +106,11 @@ namespace
                 H.block<3, 3>(3, 3) = blk;
             }
         }
+        else if(dx.squaredNorm() == 0.0)
+        {
+            G.setZero();
+            H.setZero();
+        }
         else
         {
             SVS::dEdX(G, Kt2, X, L0);
@@ -96,7 +126,8 @@ namespace
         if(gradient_only)
             return;
 
-        make_spd(H);
+        if(project_hessian)
+            make_spd(H);
         TripletMatrixAssembler MA{H3x3s};
         MA.half_block<StencilSize>(I * HalfHessianSize).write(PP, H);
     }
@@ -224,7 +255,7 @@ class SoftVertexStitch : public InterPrimitiveConstitution
         int  n = (int)topos.size();
         if(n > 0)
         {
-            k<<<best_grid_dim(n, k), best_block_dim(k), 0, nullptr>>>(
+            k<<<best_grid_dim(n, k), best_block_dim(k), 0, info.stream()>>>(
                 topos.cview(),
                 info.positions().cviewer(),
                 kappas.cview(),
@@ -266,6 +297,7 @@ class SoftVertexStitch : public InterPrimitiveConstitution
                 info.hessians().viewer(),
                 info.dt(),
                 info.gradient_only(),
+                info.project_hessian(),
                 n);
         }
     }

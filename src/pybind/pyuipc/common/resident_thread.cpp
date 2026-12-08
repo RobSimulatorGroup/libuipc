@@ -11,10 +11,33 @@
 namespace pyuipc
 {
 using namespace uipc;
+
+namespace
+{
+    struct ResidentThreadDeleter
+    {
+        void operator()(ResidentThread* p) const noexcept
+        {
+            if(!p)
+                return;
+            if(Py_IsInitialized() && PyGILState_Check())
+            {
+                py::gil_scoped_release release;
+                delete p;
+            }
+            else
+            {
+                delete p;
+            }
+        }
+    };
+}  // namespace
+
 PyResidentThread::PyResidentThread(py::module& m)
 {
-    auto class_ResidentThread = py::class_<ResidentThread>(
-        m, "ResidentThread", R"(Resident thread for executing Python callables in a separate thread.)");
+    auto class_ResidentThread =
+        py::class_<ResidentThread, std::unique_ptr<ResidentThread, ResidentThreadDeleter>>(
+            m, "ResidentThread", R"(Resident thread for executing Python callables in a separate thread.)");
     class_ResidentThread.def(py::init<>(), R"(Create a new resident thread.)");
     class_ResidentThread.def(
         "post",
@@ -22,17 +45,27 @@ PyResidentThread::PyResidentThread(py::module& m)
         {
             // func must be a callable object with no arguments
             PYUIPC_ASSERT(py::isinstance<py::function>(func), "func must be a callable object");
+            auto safe_func =
+                std::shared_ptr<py::function>(new py::function(std::move(func)),
+                                              [](py::function* p)
+                                              {
+                                                  if(Py_IsInitialized())
+                                                  {
+                                                      py::gil_scoped_acquire acquire;
+                                                      delete p;
+                                                  }
+                                              });
             return self.post(
-                [func]()
+                [safe_func = std::move(safe_func)]()
                 {
                     py::gil_scoped_acquire acquire;
                     try
                     {
-                        func();
+                        (*safe_func)();
                     }
                     catch(const std::exception& e)
                     {
-                        logger::error("Exception in ResidentThread:", e.what());
+                        logger::error("Exception in ResidentThread: {}", e.what());
                     }
                 });
         },

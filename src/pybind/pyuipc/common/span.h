@@ -15,7 +15,14 @@ Returns:
     int: Number of elements.)");
     class_Span.def(
         "__getitem__",
-        [](span<T>& s, size_t i) { return s[i]; },
+        [](span<T>& s, py::ssize_t i)
+        {
+            if(i < 0)
+                i += static_cast<py::ssize_t>(s.size());
+            if(i < 0 || static_cast<size_t>(i) >= s.size())
+                throw py::index_error();
+            return s[static_cast<size_t>(i)];
+        },
         py::arg("index"),
         R"(Get an element by index.
 Args:
@@ -25,7 +32,7 @@ Returns:
     class_Span.def(
         "__iter__",
         [](span<T>& s) { return py::make_iterator(s.begin(), s.end()); },
-        py::keep_alive<0, 1>(),
+        KeepAliveOnReturn(),
         R"(Create an iterator over the span.
 Returns:
     iterator: Iterator over span elements.)");
@@ -33,7 +40,14 @@ Returns:
     {
         class_Span.def(
             "__setitem__",
-            [](span<T>& s, size_t i, T v) { s[i] = v; },
+            [](span<T>& s, py::ssize_t i, T v)
+            {
+                if(i < 0)
+                    i += static_cast<py::ssize_t>(s.size());
+                if(i < 0 || static_cast<size_t>(i) >= s.size())
+                    throw py::index_error();
+                s[static_cast<size_t>(i)] = v;
+            },
             py::arg("index"),
             py::arg("value"),
             R"(Set an element by index.

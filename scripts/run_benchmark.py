@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -41,6 +43,7 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> dict[str, dict[str, Any]]:
     registry: dict[str, dict[str, Any]] = {}
     required = {
         "name",
+        "tier",
         "description",
         "entrypoint",
         "workingDirectory",
@@ -58,6 +61,8 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> dict[str, dict[str, Any]]:
             raise ValueError("benchmark name must be a non-empty string")
         if name in registry:
             raise ValueError(f"duplicate benchmark name: {name}")
+        if entry["tier"] not in ("small", "standard", "stress"):
+            raise ValueError(f"{name}.tier must be small, standard or stress")
         for field in ("defaultFrames", "quickFrames"):
             if not isinstance(entry[field], int) or entry[field] <= 0:
                 raise ValueError(f"{name}.{field} must be a positive integer")
@@ -87,6 +92,64 @@ def missing_required_paths(entry: Mapping[str, Any]) -> list[Path]:
         for value in entry["requiredPaths"]
         if not (path := repo_path(value)).exists()
     ]
+
+
+def validate_registry(registry: Mapping[str, dict[str, Any]]) -> None:
+    """Check the actual samples checkout without importing GPU dependencies."""
+    for name, entry in registry.items():
+        missing = missing_required_paths(entry)
+        if missing:
+            raise ValueError(f"{name}: missing benchmark inputs: "
+                             + ", ".join(str(path) for path in missing)
+                             + "; initialize libuipc-samples at the parent gitlink "
+                             "and verify that the pinned revision supplies these files")
+        if entry["entrypoint"] not in entry["requiredPaths"]:
+            raise ValueError(f"{name}: entrypoint must be declared in requiredPaths")
+        if not repo_path(entry["workingDirectory"]).is_dir():
+            raise ValueError(f"{name}: workingDirectory is not a directory")
+        for value in entry["requiredPaths"]:
+            path = repo_path(value)
+            if path.suffix == ".py":
+                try:
+                    compile(path.read_bytes(), str(path), "exec")
+                except SyntaxError as error:
+                    raise ValueError(f"{name}: invalid Python input {path}: {error}") from error
+
+
+def use_samples_directory(entry: Mapping[str, Any], directory: Path) -> dict[str, Any]:
+    """Rebase sample inputs onto an isolated in-repository worktree."""
+    directory = directory.resolve()
+    try:
+        relative = directory.relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError as error:
+        raise ValueError("--samples-directory must be inside the repository") from error
+
+    def rebase(value: str) -> str:
+        prefix = "libuipc-samples/"
+        return relative + "/" + value[len(prefix):] if value.startswith(prefix) else value
+
+    return {
+        **entry,
+        "entrypoint": rebase(entry["entrypoint"]),
+        "workingDirectory": rebase(entry["workingDirectory"]),
+        "requiredPaths": [rebase(value) for value in entry["requiredPaths"]],
+    }
+
+
+def input_fingerprints(entry: Mapping[str, Any]) -> dict[str, str]:
+    """Hash declared input content outside the timed simulation interval."""
+    fingerprints = {}
+    for value in entry["requiredPaths"]:
+        path = repo_path(value)
+        paths = sorted(path.rglob("*")) if path.is_dir() else [path]
+        for source in paths:
+            if source.is_file():
+                digest = hashlib.sha256()
+                with source.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                fingerprints[source.relative_to(REPO_ROOT).as_posix()] = digest.hexdigest()
+    return fingerprints
 
 
 def parse_overrides(values: list[str]) -> dict[str, str]:
@@ -162,7 +225,8 @@ def display_command(command: list[str]) -> str:
 
 
 def command_output(
-    command: list[str], environment: Mapping[str, str] | None = None
+    command: list[str], environment: Mapping[str, str] | None = None,
+    *, working_directory: Path | None = None,
 ) -> str:
     try:
         result = subprocess.run(
@@ -171,10 +235,28 @@ def command_output(
             text=True,
             check=False,
             env=None if environment is None else dict(environment),
+            cwd=working_directory,
         )
     except OSError:
         return "unavailable"
     return result.stdout.strip() if result.returncode == 0 else "unavailable"
+
+
+def runtime_fingerprint(
+    python: str, environment: Mapping[str, str], working_directory: Path
+) -> dict[str, Any]:
+    output = command_output(
+        [python, str(REPO_ROOT / "scripts" / "benchmark_runtime.py")],
+        environment,
+        working_directory=working_directory,
+    )
+    try:
+        payload = json.loads(output)
+    except (ValueError, TypeError):
+        return {"available": False, "error": "Runtime fingerprint probe failed"}
+    if not isinstance(payload, dict) or not payload.get("nativeFiles"):
+        return {"available": False, "error": "Runtime probe found no native binaries"}
+    return {"available": True, **payload}
 
 
 def runtime_facts(python: str, environment: Mapping[str, str]) -> dict[str, Any]:
@@ -213,7 +295,9 @@ def parse_reported_summary(output: str) -> dict[str, Any] | None:
     }
 
 
-def parse_reported_benchmark(output: str) -> dict[str, Any] | None:
+def parse_reported_benchmark(
+    output: str, expected_frames: int | None = None,
+) -> dict[str, Any] | None:
     """Parse the last compact result emitted by a canonical sample."""
     prefix = "BENCHMARK_RESULT "
     lines = [line for line in output.splitlines() if line.startswith(prefix)]
@@ -232,9 +316,17 @@ def parse_reported_benchmark(output: str) -> dict[str, Any] | None:
         )
     if not all(
         isinstance(value, (int, float)) and not isinstance(value, bool)
+        and math.isfinite(value) and value >= 0
         for value in frame_ms
     ):
-        raise ValueError("BENCHMARK_RESULT.frame_ms must contain only numbers")
+        raise ValueError("BENCHMARK_RESULT.frame_ms must contain finite non-negative numbers")
+    if expected_frames is not None and len(frame_ms) != expected_frames:
+        raise ValueError("BENCHMARK_RESULT frame count differs from requested frames")
+    for index, stats in enumerate(frame_stats, 1):
+        if not isinstance(stats, dict) or stats.get("completed") is not True:
+            raise ValueError(f"BENCHMARK_RESULT frame {index} did not complete")
+        if stats.get("frame") != index:
+            raise ValueError("BENCHMARK_RESULT frame sequence must start at 1 without gaps")
     return payload
 
 
@@ -325,14 +417,9 @@ def write_metadata(path: Path, payload: Mapping[str, Any]) -> None:
 def run_benchmark(args: argparse.Namespace, registry: Mapping[str, dict[str, Any]]) -> int:
     if args.name not in registry:
         raise ValueError(f"unknown benchmark: {args.name}")
-    entry = registry[args.name]
-    missing = missing_required_paths(entry)
-    if missing:
-        paths = "\n  ".join(str(path) for path in missing)
-        raise ValueError(
-            "benchmark assets are missing; run git submodule update --init --recursive:\n  "
-            + paths
-        )
+    samples_directory = (args.samples_directory or REPO_ROOT / "libuipc-samples").resolve()
+    entry = use_samples_directory(registry[args.name], samples_directory)
+    validate_registry({args.name: entry})
 
     frames = entry["quickFrames"] if args.quick else (
         args.frames if args.frames is not None else entry["defaultFrames"]
@@ -352,6 +439,14 @@ def run_benchmark(args: argparse.Namespace, registry: Mapping[str, dict[str, Any
         return 0
     sys.stdout.flush()
 
+    # Capture provenance before launch, not only after a possibly long run.
+    revisions = {
+        "libuipc": git_state(REPO_ROOT),
+        "libuipc-samples": git_state(samples_directory),
+    }
+    inputs_before = input_fingerprints(entry)
+    runtime_before = runtime_fingerprint(python, environment, working_directory)
+    runtime = runtime_facts(python, environment)
     started = dt.datetime.now(dt.timezone.utc)
     start_time = time.perf_counter()
     output_lines: list[str] = []
@@ -382,9 +477,21 @@ def run_benchmark(args: argparse.Namespace, registry: Mapping[str, dict[str, Any
         return_code = 130
     gpu_memory = memory_monitor.stop()
     duration = time.perf_counter() - start_time
+    runtime_after = runtime_fingerprint(python, environment, working_directory)
+    inputs_after = input_fingerprints(entry)
 
     output = "".join(output_lines)
-    reported_benchmark = parse_reported_benchmark(output)
+    result_error = None
+    reported_benchmark = None
+    child_return_code = return_code
+    try:
+        reported_benchmark = parse_reported_benchmark(output, frames)
+        if reported_benchmark is None:
+            raise ValueError("sample did not emit BENCHMARK_RESULT")
+    except ValueError as error:
+        result_error = str(error)
+        return_code = return_code or 2
+        print(f"error: {result_error}", file=sys.stderr)
     reported_timing = parse_reported_summary(output)
     if reported_benchmark is not None:
         frame_ms = [float(value) for value in reported_benchmark["frame_ms"]]
@@ -399,11 +506,14 @@ def run_benchmark(args: argparse.Namespace, registry: Mapping[str, dict[str, Any
         "schemaVersion": 1,
         "benchmark": args.name,
         "description": entry["description"],
+        "tier": entry.get("tier"),
         "frames": frames,
         "startedAt": started.isoformat(),
-        "runId": started.strftime("%Y%m%dT%H%M%SZ"),
+        "runId": started.strftime("%Y%m%dT%H%M%S.%fZ"),
         "durationSeconds": duration,
         "returnCode": return_code,
+        "childReturnCode": child_return_code,
+        "resultError": result_error,
         "command": command,
         "workingDirectory": str(working_directory),
         "environment": {
@@ -411,12 +521,19 @@ def run_benchmark(args: argparse.Namespace, registry: Mapping[str, dict[str, Any
             "unset": entry.get("unsetEnvironment", []),
             "overrides": overrides,
         },
-        "revisions": {
-            "libuipc": git_state(REPO_ROOT),
-            "libuipc-samples": git_state(REPO_ROOT / "libuipc-samples"),
-        },
+        "revisions": revisions,
+        "samplesDirectory": str(samples_directory),
         "python": python,
-        "runtime": runtime_facts(python, environment),
+        "runtime": runtime,
+        "provenance": {
+            "runtimeBefore": runtime_before,
+            "runtimeAfter": runtime_after,
+            "runtimeUnchanged": bool(runtime_before.get("available"))
+                                and runtime_before == runtime_after,
+            "inputsBefore": inputs_before,
+            "inputsAfter": inputs_after,
+            "inputsUnchanged": inputs_before == inputs_after,
+        },
         "reportedFrameTiming": reported_timing,
         "reportedBenchmark": reported_benchmark,
         "gpuMemory": gpu_memory,
@@ -426,6 +543,7 @@ def run_benchmark(args: argparse.Namespace, registry: Mapping[str, dict[str, Any
         f"{metadata_path.stem}-{metadata['runId']}{metadata_path.suffix}"
     )
     log_path = archive_path.with_suffix(".log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(output, encoding="utf-8")
     write_metadata(archive_path, metadata)
     write_metadata(metadata_path, metadata)
@@ -441,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("list", help="list registered project benchmarks")
+    subparsers.add_parser("validate", help="check registry against pinned samples without a GPU")
     run_parser = subparsers.add_parser("run", help="run one project benchmark")
     run_parser.add_argument("name")
     frames = run_parser.add_mutually_exclusive_group()
@@ -448,16 +567,22 @@ def main(argv: list[str] | None = None) -> int:
     frames.add_argument("--quick", action="store_true")
     run_parser.add_argument("--python", default=sys.executable)
     run_parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+    run_parser.add_argument("--samples-directory", type=Path,
+                            help="use an isolated samples worktree inside this repository")
     run_parser.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
     try:
         registry = load_manifest(args.manifest)
+        if args.command == "validate":
+            validate_registry(registry)
+            print(f"Validated {len(registry)} benchmark entries against the samples checkout")
+            return 0
         if args.command == "list":
             for name, entry in registry.items():
                 status = "ready" if not missing_required_paths(entry) else "missing assets"
                 print(
-                    f"{name:24} {status:14} frames={entry['defaultFrames']:4d}  "
+                    f"{name:24} {entry['tier']:8} {status:14} frames={entry['defaultFrames']:4d}  "
                     f"{entry['description']}"
                 )
             return 0

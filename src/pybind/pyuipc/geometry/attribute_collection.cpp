@@ -80,27 +80,27 @@ Returns:
 
                 if(is_vector)  // Vector Type
                 {
-                    if(arr.shape(0) == 2)
+                    if(arr.size() == 2)
                     {
                         return self.create(name, to_matrix<Vector2>(arr));
                     }
-                    else if(arr.shape(0) == 3)
+                    else if(arr.size() == 3)
                     {
                         return self.create(name, to_matrix<Vector3>(arr));
                     }
-                    else if(arr.shape(0) == 4)
+                    else if(arr.size() == 4)
                     {
                         return self.create(name, to_matrix<Vector4>(arr));
                     }
-                    else if(arr.shape(0) == 6)
+                    else if(arr.size() == 6)
                     {
                         return self.create(name, to_matrix<Vector6>(arr));
                     }
-                    else if(arr.shape(0) == 9)
+                    else if(arr.size() == 9)
                     {
                         return self.create(name, to_matrix<Vector9>(arr));
                     }
-                    else if(arr.shape(0) == 12)
+                    else if(arr.size() == 12)
                     {
                         return self.create(name, to_matrix<Vector12>(arr));
                     }
@@ -159,32 +159,78 @@ Returns:
             "create",
             [](AttributeCollection& self, std::string_view name, py::array_t<IndexT> arr) -> S<IAttributeSlot>
             {
-                bool is_scalar = arr.ndim() == 0;
+                bool is_scalar =
+                    arr.ndim() == 0 || (arr.ndim() == 1 && arr.shape(0) == 1)
+                    || (arr.ndim() == 2 && arr.shape(0) == 1 && arr.shape(1) == 1);
                 if(is_scalar)
                 {
                     return self.create(name, *arr.data());
                 }
 
-                bool is_vector =
-                    arr.ndim() == 1 || (arr.ndim() == 2 && arr.shape(1) == 1);
+                bool is_vector = arr.ndim() == 1
+                                 || (arr.ndim() == 2 && arr.shape(1) == 1)
+                                 || (arr.ndim() == 2 && arr.shape(0) == 1);
 
                 if(is_vector)  // Vector Type
                 {
-                    if(arr.shape(0) == 2)
+                    if(arr.size() == 2)
                     {
                         return self.create(name, to_matrix<Vector2i>(arr));
                     }
-                    else if(arr.shape(0) == 3)
+                    else if(arr.size() == 3)
                     {
                         return self.create(name, to_matrix<Vector3i>(arr));
                     }
-                    else if(arr.shape(0) == 4)
+                    else if(arr.size() == 4)
                     {
                         return self.create(name, to_matrix<Vector4i>(arr));
+                    }
+                    else if(arr.size() == 6)
+                    {
+                        return self.create(name, to_matrix<Vector6i>(arr));
+                    }
+                    else if(arr.size() == 9)
+                    {
+                        return self.create(name, to_matrix<Vector9i>(arr));
+                    }
+                    else if(arr.size() == 12)
+                    {
+                        return self.create(name, to_matrix<Vector12i>(arr));
                     }
                     else
                     {
                         throw std::runtime_error(PYUIPC_MSG("Unsupported vector size"));
+                    }
+                }
+                else if(arr.ndim() == 2)  // Matrix Type or Vector Type
+                {
+                    if(arr.shape(0) == 2 && arr.shape(1) == 2)
+                    {
+                        return self.create(name, to_matrix<Matrix2x2i>(arr));
+                    }
+                    else if(arr.shape(0) == 3 && arr.shape(1) == 3)
+                    {
+                        return self.create(name, to_matrix<Matrix3x3i>(arr));
+                    }
+                    else if(arr.shape(0) == 4 && arr.shape(1) == 4)
+                    {
+                        return self.create(name, to_matrix<Matrix4x4i>(arr));
+                    }
+                    else if(arr.shape(0) == 6 && arr.shape(1) == 6)
+                    {
+                        return self.create(name, to_matrix<Matrix6x6i>(arr));
+                    }
+                    else if(arr.shape(0) == 9 && arr.shape(1) == 9)
+                    {
+                        return self.create(name, to_matrix<Matrix9x9i>(arr));
+                    }
+                    else if(arr.shape(0) == 12 && arr.shape(1) == 12)
+                    {
+                        return self.create(name, to_matrix<Matrix12x12i>(arr));
+                    }
+                    else
+                    {
+                        throw std::runtime_error(PYUIPC_MSG("Unsupported matrix size"));
                     }
                 }
                 else
@@ -282,7 +328,7 @@ Returns:
     class_AttributeCollection.def(
         "reorder",
         [](AttributeCollection& self, py::array_t<SizeT> arr)
-        { self.reorder(as_span<SizeT>(arr)); },
+        { self.reorder(as_span<const SizeT>(arr)); },
         py::arg("indices"),
         R"(Reorder attributes according to the given indices.
 Args:

@@ -115,6 +115,11 @@ the right size:
 Instancing is preferable to duplicating identical meshes when only pose and
 per-body state differ.
 
+In Python, `uipc.geometry.affine_body.transform_to_q(transforms)` accepts
+an array of shape `(N, 4, 4)` and returns `(N, 12, 1)`. The first three
+entries of each state are the translation from `transforms[i, :3, 3]`.
+To convert back, pass `states[:, :, 0]` to `q_to_transform`.
+
 ## Mass and stiffness
 
 The standard overload computes mass properties from mesh geometry and
@@ -142,11 +147,11 @@ pairwise table.
 ## Deeper examples and implementation evidence
 
 - Python starting point:
-  [`1_hello_libuipc`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/1_hello_libuipc/main.py)
+  [`1_hello_libuipc`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/forward/1_hello_libuipc/main.py)
 - larger ABD systems:
-  [`6_wrecking_balls`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/6_wrecking_balls/main.py)
+  [`6_wrecking_balls`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/forward/6_wrecking_balls/main.py)
 - material-dependent sliding:
-  [`10_ramp_sliding`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/10_ramp_sliding/main.py)
+  [`10_ramp_sliding`](https://github.com/spiriMirror/libuipc-samples/blob/main/examples/forward/10_ramp_sliding/main.py)
 - C++ regression baselines:
   [`0_abd_gravity.cpp`](https://github.com/spiriMirror/libuipc/blob/main/apps/tests/sim_case/0_abd_gravity.cpp)
   and

@@ -12,13 +12,22 @@ TEST_CASE("scene_config_schema_and_validation", "[scene][config]")
 
     REQUIRE(schema.at("schemaVersion") == 1);
     REQUIRE(schema.at("strictUnknownKeys") == true);
-    REQUIRE(entries.size() == 48);
+    REQUIRE(entries.size() == 53);
+    REQUIRE(entries.at("diff_sim/linear_system/tol_rate").at("default").get<Float>()
+            == Catch::Approx(1e-14));
+    REQUIRE(entries.at("diff_sim/linear_system/max_iter").at("default").get<IndexT>() == 30000);
+    REQUIRE(entries.at("diff_sim/linear_system/use_cuda_graph").at("default").get<IndexT>()
+            == 2);
+    REQUIRE(entries.at("diff_sim/linear_system/use_cuda_graph").at("enum")
+            == Json::array({0, 1, 2}));
     REQUIRE(entries.at("dt").at("default").get<Float>() == Catch::Approx(0.01));
     REQUIRE(entries.at("dt").at("unit") == "s");
     REQUIRE(entries.at("gravity").at("componentCount") == 3);
     REQUIRE(entries.at("newton/semi_implicit/enable").at("default").get<IndexT>() == 1);
     REQUIRE(entries.at("newton/semi_implicit/K_min").at("default").get<IndexT>() == 6);
     REQUIRE(entries.at("newton/use_adaptive_tol").at("status") == "reserved");
+    REQUIRE(entries.at("line_search/cubic_refinement").at("default").get<IndexT>() == 0);
+    REQUIRE(entries.at("linear_system/keep_preconditioner").at("default").get<IndexT>() == 0);
     REQUIRE(entries.at("newton/use_adaptive_tol").at("const") == 0);
     REQUIRE(entries.at("sanity_check/mode").at("enum") == Json::array({"normal", "quiet"}));
     REQUIRE(entries.at("contact/al-ipc/mu_scale_mode").at("default") == "per_vertex");
@@ -80,6 +89,30 @@ TEST_CASE("scene_config_schema_and_validation", "[scene][config]")
         config                                      = Scene::default_config();
         config["contact"]["adaptive"]["min_kappa"]  = 2.0e9;
         config["contact"]["adaptive"]["init_kappa"] = 1.0e9;
+        REQUIRE_THROWS(Scene{config});
+    }
+
+    SECTION("adjoint solver options validate independently")
+    {
+        const auto defaults = Scene::default_config();
+        auto       config   = defaults;
+        config["diff_sim"]["linear_system"]["tol_rate"]       = 1e-10;
+        config["diff_sim"]["linear_system"]["max_iter"]       = 2000;
+        config["diff_sim"]["linear_system"]["use_cuda_graph"] = 0;
+        Scene scene{config};
+        REQUIRE(scene.config().find<Float>("linear_system/tol_rate")->view()[0]
+                == defaults["linear_system"]["tol_rate"].get<Float>());
+        for(Float tolerance : {0.0, 1.0})
+        {
+            config                                          = defaults;
+            config["diff_sim"]["linear_system"]["tol_rate"] = tolerance;
+            REQUIRE_THROWS(Scene{config});
+        }
+        config                                          = defaults;
+        config["diff_sim"]["linear_system"]["max_iter"] = 0;
+        REQUIRE_THROWS(Scene{config});
+        config                                                = defaults;
+        config["diff_sim"]["linear_system"]["use_cuda_graph"] = 3;
         REQUIRE_THROWS(Scene{config});
     }
 

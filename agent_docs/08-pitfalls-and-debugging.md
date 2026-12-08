@@ -50,12 +50,13 @@ touching that area; several of these have bitten us more than once.
   `cuda`, then run the Python post-build sync above. A mixed old/new vtable can
   dispatch `status()` or `frame_stats()` into a neighboring virtual slot and
   appear as recursion, an unrelated assertion, or an invalid world.
-- **CMake+ninja does not track compile-flag changes** (purely mtime-driven).
-  After flipping a global flag (e.g. RDC), stale objects slip through the
-  link and fake a "verified" result — clean the object dir before believing
-  it. This produced the wrong "RDC can be disabled" conclusion (RDC must
-  stay ON: `affine_body/utils.cu` `UIPC_GENERIC` free functions are called
-  cross-TU; off → `ptxas fatal: Unresolved extern`).
+- **Verify the generated commands after changing build flags.** Ninja tracks
+  command-line changes, including compiler flags
+  ([manual](https://ninja-build.org/manual.html#_comparison_to_make)). Reconfigure,
+  inspect `compile_commands.json`, and confirm the affected compile/device-link
+  steps. Use a fresh build directory to resolve suspected stale artifacts.
+  The old claim that Ninja is purely mtime-driven was incorrect; RDC must
+  still stay ON for cross-TU device calls in `affine_body/utils.cu`.
 - **`file(GLOB ... CONFIGURE_DEPENDS)`** is now on all project CMake files:
   adding/removing sources does NOT need a manual re-configure (the older
   note in handoff's environment section predates this).
@@ -104,11 +105,11 @@ touching that area; several of these have bitten us more than once.
 
 ## Performance measurement
 
-- **Start from the current four-scene reference**, not a number copied from
-  handoff history. The 2026-09-01 RTX 5090/CUDA 13.2 baseline is
-  `performance/2026-09-01-cross-domain-baseline.md` and requires three fresh
-  processes, the declared frame window, structured iteration counts, and a
-  separate Timer diagnostic.
+- **Start with fresh same-machine measurements of relevant registered workloads.**
+  Follow the [benchmark guide](../docs/development/testing_and_benchmarks.md):
+  fixed inputs and build settings, at least three fresh processes per version,
+  the same frame window, structured iteration counts, and separate Timer
+  diagnostics. Historical device values are evidence, not universal targets.
 - **Build contention pollutes timing completely.** A hot build once made
   sanity_check look like a 112 ms/frame culprit (idle machine: 2-5 ms).
   Benchmark only on an idle machine.
@@ -144,8 +145,8 @@ touching that area; several of these have bitten us more than once.
 - **Cloth membrane `1/sqrt(I5)` singularity** (`strain_limiting_baraff_
   witkin_shell_2d.h`): a fully collapsed triangle (directional stretch
   λ→0) produced inf/NaN forces — and even the NEAR-singular regime was
-  silently poisoning PCG conditioning (case 88: 145 PCG/solve with
-  pathological 14-Newton frames). Fixed with a 1e-12 floor on I5; case 88
+  silently poisoning PCG conditioning (case 46: 145 PCG/solve with
+  pathological 14-Newton frames). Fixed with a 1e-12 floor on I5; case 46
   dropped 266 -> 203 ms/frame as a side effect (35/solve now). Stiff-GIPC
   has the same unguarded hole.
 - **Cloth vs Stiff-GIPC alignment audit (2026-08-24)**: the SLBWS membrane
@@ -176,21 +177,19 @@ touching that area; several of these have bitten us more than once.
   use it); `Warn` keeps kappa-clamp warnings visible.
 - stdout redirection block-buffers printf in some native code — a timeout
   kill loses logs; instrumented prints need `fflush(stdout)`.
-- **Stale-dll trap when benchmarking solver changes through the python
-  samples:** the samples load the dlls from
-  `<python>\\Lib\\site-packages\\uipc\\_native\\`, NOT from `build/`. After
-  rebuilding backend `.cu` files, re-copy `build/Release/bin/uipc_*.dll`
-  into both `build/python/src/uipc/_native/` and the site-packages
-  `_native/` dir before running — otherwise python silently runs the OLD
-  solver and trajectory/timing comparisons are garbage (this once cost a
-  full debug round chasing a MAS "freeze" that was just a stale dll).
+- **Verify the runtime used by Python benchmarks.** A backend-only build does
+  not run pyuipc's staging hook; build `pyuipc` afterward to refresh the staged
+  and installed package (see Build & CI above). Check the selected interpreter,
+  imported package path and backend hash instead of assuming Python loads
+  from `build/` or a particular site-packages directory. The canonical runner
+  records pre/post runtime and input fingerprints outside frame timing.
 - **Incremental Scene commits require the exact compatible baseline.** They now
   propagate subscene/contact topology, geometry removal, sparse IDs, and
   allocator state, but they are deltas rather than standalone Scene files. Use
   full SceneIO to establish or migrate a baseline, reject pending mutations at
   snapshot time, and read doc 11 before extending commit/update.
 - **The `none` backend is not a CPU simulator.** It advances the frame without
-  physics and does not settle post-init pending geometry mutations.
+  physics, but settles post-init pending geometry mutations on each advance.
 
 ## Simulation semantics (contact/constraints/ABD)
 
@@ -211,8 +210,9 @@ touching that area; several of these have bitten us more than once.
 - **Sanity check failure permanently invalidates the world**
   ("World is not valid, frame set to 0"): intersection reports set
   `m_valid=false` and `advance` becomes a no-op. Use sanity_check=enable as
-  a *probe* (e.g. verifying an initial pose is penetration-free), not in
-  production scenes where mid-run contact is expected.
+  an initial-state validation gate (e.g. verifying a penetration-free pose).
+  It runs before backend initialization; ordinary contact during simulation
+  is handled by the collision/solver pipeline, not this initial check.
 - **Implicit ground half-plane CCD asserts `toi > 0`**: an object starting
   *exactly* on the plane (gap == 0, moving into it) reports `toi == -0` and
   aborts. Start objects ~1 mm above the ground and let contact engage
@@ -229,12 +229,31 @@ touching that area; several of these have bitten us more than once.
   100000000") are the min/max policy working as designed on
   disabled/zero-stiffness pairs — not an error (handoff: "Default kappa
   policy").
+- **PCG's relative tolerance lives in the preconditioner's norm.** PCG
+  stops on `|r^T z| <= tol_rate * |r0^T z0|` with `z = P^-1 r`, so a change
+  to the preconditioner changes what "converged" means. A stale one (the
+  opt-in `linear_system/keep_preconditioner`, doc 05) can make the solve stop
+  while the step of the free bodies is still about zero; Newton's
+  displacement test reads that as convergence, and momentum is lost with
+  every frame converged and no limit hit. Fewer Newton iterations were the
+  symptom, not a gain: judge a solver-path change by body motion (fall per
+  frame, kinetic energy) against upstream and a tight-`tol_rate` reference,
+  not by iteration counts.
 
 ## GPU / cuda_tool
 
 - Kernel launch block sizes come from `cuda_tool::best_block_dim(kernel)`
   with a **per-kernel-address** occupancy cache (see the suite-pollution
-  entry above — never key it by type).
+  entry above — never key it by type). FP64-heavy per-item kernels over
+  short lists (CCD filters) use `cuda_tool::spread_block_dim` instead: the
+  occupancy block size packs a few thousand such threads onto a handful of
+  SMs, whose 1/64-rate FP64 pipes then serialize them.
+  Kernels over a few items with many registers per thread (the ABD
+  producers listed in doc 05's launch-shape exceptions) use it too: their
+  occupancy block is one block that
+  needs most of an SM's registers however few threads work, and on a
+  busy GPU it holds back every later grid of its stream priority until
+  a whole SM is free.
 - **CUDA-graph capture traps** (learned the hard way in the FusedPCG graph
   work):
   - A captured graph bakes every kernel's **by-value arguments** — including
@@ -250,14 +269,35 @@ touching that area; several of these have bitten us more than once.
     `params.conditional.phGraph_out[0]`; do NOT point it at your own
     variable (the node is created but the body graph handle is never
     populated and the error code stays "success").
-  - **Blocking streams do not wait for legacy-default-stream work.** A
-    `cudaMemcpyAsync` H2D on the default stream followed by
-    `cudaGraphLaunch` on a blocking stream races (we read an uninitialized
-    device tolerance → `dx=0` → flat line-search energy). Upload
-    graph-consumed host data with a *synchronous* `cudaMemcpy`.
+  - **Blocking streams synchronize with the legacy default stream in the
+    same context.** Non-blocking streams are exempt; per-thread defaults
+    have different semantics. See the [CUDA stream contract](https://docs.nvidia.com/cuda/cuda-runtime-api/stream-sync-behavior.html).
+    The existing graph path retains a synchronous tolerance upload; do not
+    remove it based on the obsolete contrary comment in `graph.h`. A new
+    concurrency diagnosis must establish the actual streams and dependencies.
+    The mode-2 PCG graph is enqueued without a host wait and relies on this
+    rule: legacy-stream consumers of the solution wait for it, but a
+    consumer on a non-blocking side stream is ordered after the solve only
+    when it is forked from the legacy stream (as `SideStreams::fork` does).
   - A launch into the legacy default stream during capture invalidates the
     capture (detected at `cudaStreamEndCapture`) — use that as the automatic
-    fallback signal for un-plumbed callees.
+    fallback signal for un-plumbed callees. A checked call on a captured
+    stream after the invalidation fails and throws (e.g. the event record of
+    `SideStreams::join` behind the fused PCG step's parallel segments):
+    `GraphCapture`/`GraphWhile::capture` catch that, end the capture (which
+    takes every joined stream out of capture mode) and take the same
+    fallback. An exception on a valid capture is rethrown once the capture
+    is ended; `GraphCapture::recapture()` then also drops its instantiated
+    graph, as `capture()` does, so the stale graph is not replayed. An invalidated capture into a conditional node's body
+    (`cudaStreamBeginCaptureToGraph`, the WHILE loop body) leaves the parent
+    graph unsafe to destroy on CUDA 13.4: the body graph handle turns
+    invalid, and `cudaGraphDestroy` of the parent (or `cudaGraphDestroyNode`
+    of the WHILE node) segfaults. `GraphWhile` therefore abandons that graph
+    (one leak per instance, which is disabled afterwards).
+  - The static cudart gives every DSO its own runtime: `cudaGetLastError`
+    in the backend does not clear an error raised by code compiled into a
+    test executable (or vice versa). Test code that provokes CUDA errors
+    must clear them in its own runtime.
   - Graph replay vs plain launches can schedule blocks differently →
     different atomic-add arrival order → ULP divergence → chaotic scenes
     diverge after contact onset. Expected; do not chase bit-equality there.
@@ -274,7 +314,10 @@ touching that area; several of these have bitten us more than once.
     block replay**: per-iteration condition evaluation + body dispatch cost
     real microseconds; measured on ~85-iteration solves the block path (host
     check every 5) wins by ~10%. Graphs kill *launch* gaps, not *loop-control*
-    gaps — amortize the control decision over several iterations.
+    gaps — amortize the control decision over several iterations. The
+    FusedPCG WHILE body therefore runs two fused iterations per evaluation
+    and publishes the decision from the direction kernel (no separate
+    control node).
 - `DeviceVector::resize(n)` value-initializes the grown tail (thrust
   parity); `loose_resize_entries` deliberately does NOT initialize —
   see below.

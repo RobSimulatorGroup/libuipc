@@ -193,14 +193,6 @@ void SimEngine::advance_AL()
         return true;
     };
 
-    auto update_diff_parm = [this]()
-    {
-        if(m_global_diff_sim_manager)
-        {
-            Timer timer{"Update Diff Parm"};
-            m_global_diff_sim_manager->update();
-        }
-    };
 
     auto report_line_search_failure = [&](Float trial_alpha, Float E0, Float E)
     {
@@ -240,7 +232,7 @@ void SimEngine::advance_AL()
         else
         {
             logger::info("Newton Iteration Converged with Iteration Count: {}, Bound: [{}, {}]",
-                         iter,
+                         m_frame_newton_iterations,
                          m_newton_min_iter->view()[0],
                          m_newton_max_iter->view()[0]);
         }
@@ -276,7 +268,6 @@ void SimEngine::advance_AL()
             world().scene().solve_pending();
 
             // Update the diff parms
-            update_diff_parm();
         }
 
         // Simulation:
@@ -485,6 +476,7 @@ void SimEngine::advance_AL()
             if(!m_frame_hit_line_search_limit)
                 check_newton_iter(newton_iter);
             m_frame_completed = true;
+            ++m_advance_generation;
         }
 
         logger::info("<<< End Frame: {}", m_current_frame);
@@ -494,14 +486,10 @@ void SimEngine::advance_AL()
     {
         pipeline();
     }
-    catch(const SimEngineException& e)
+    catch(const std::exception& e)
     {
         logger::error("Engine Advance Error: {}", e.what());
         status().push_back(core::EngineStatus::error(e.what()));
-    }
-    catch(const std::exception& e)
-    {
-        UIPC_ASSERT(false, "Unexpected Exception: {}", e.what());
     }
 }
 }  // namespace uipc::backend::cuda

@@ -1,8 +1,36 @@
+/*
+ * NVIDIA contributions: side-stream launches.
+ *
+ * The NVIDIA notice applies to the contributions described above, not to the
+ * pre-existing libuipc or other contributors' code.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #include <affine_body/affine_body_constraint.h>
 #include <affine_body/utils.h>
 #include <uipc/builtin/attribute_name.h>
 #include <kernel_cout.h>
 #include <animator/utils.h>
+#include <affine_body/constraints/soft_transform_constraint_function.h>
+#include <affine_body/frame_control.h>
+#include <sim_engine.h>
+#include <affine_body/constraints/soft_transform_adjoint.h>
 #include <uipc/core/soft_transform_constraint_accessor_feature.h>
 
 namespace uipc::backend::cuda
@@ -25,35 +53,6 @@ class SoftTransformConstraintAccessorFeatureOverrider final
   private:
     SoftTransformConstraint& m_constraint;
 };
-
-inline UIPC_GENERIC Matrix12x12 compute_constraint_mass(const ABDJacobiDyadicMass& mass,
-                                                        Float translation_strength,
-                                                        Float rotation_strength)
-{
-    Float s_t = translation_strength;
-    Float s_r = rotation_strength;
-    Float m   = mass.mass();
-
-    UIPC_KERNEL_ASSERT(m > 0.0,
-                       "ABDJacobiDyadicMass has non-positive mass (%f), cannot build constraint mass matrix.",
-                       m);
-
-    Matrix12x12 M = mass.to_mat();
-
-    // Build M_cm = m*J(c)^T*J(c): the ABD mass matrix of a point mass m
-    // concentrated at the center of mass c (where mc = m*c is the first moment).
-    // M = M_cm + M_rot  (parallel-axis decomposition)
-    // M_cm captures CM translation kinetics; M_rot captures rotation/deformation about CM.
-    Vector3   mc   = mass.mass_times_x_bar();  // m*c
-    Matrix3x3 mccT = mc * mc.transpose() / m;  // m*c*c^T
-
-    ABDJacobiDyadicMass cm_mass = ABDJacobiDyadicMass::from_dyadic_mass(m, mc, mccT);
-    Matrix12x12 M_cm = cm_mass.to_mat();
-
-    // M_constraint = s_t*M_cm + s_r*(M - M_cm)
-    //              = s_r*M + (s_t - s_r)*M_cm
-    return s_r * M + (s_t - s_r) * M_cm;
-}
 
 namespace
 {
@@ -133,6 +132,18 @@ namespace
         gradients(I).write(i, G);
     }
 
+    __global__ void gather_external_aim_transforms_kernel(
+        cuda_tool::CBufferView<IndexT>  indices,
+        const Matrix4x4*                external_aims,
+        cuda_tool::BufferView<Vector12> out_targets,
+        int                             n)
+    {
+        const int I = blockIdx.x * blockDim.x + threadIdx.x;
+        if(I >= n)
+            return;
+        out_targets(I) = transform_to_q(external_aims[indices(I)]);
+    }
+
     __global__ void soft_transform_constraint_compute_gradient_hessian_k2_kernel(
         cuda_tool::BufferView<IndexT>               indices,
         cuda_tool::BufferView<Vector2>              strength_ratios,
@@ -168,9 +179,10 @@ class SoftTransformConstraint final : public AffineBodyConstraint
   public:
     using AffineBodyConstraint::AffineBodyConstraint;
 
-    vector<IndexT>   h_constrained_bodies;
-    vector<Vector12> h_aim_transforms;
-    vector<Vector2>  h_strength_ratios;
+    vector<IndexT>       h_constrained_bodies;
+    vector<Vector12>     h_aim_transforms;
+    vector<Vector2>      h_strength_ratios;
+    vector<FrameControl> frame_controls;
 
     cuda_tool::DeviceBuffer<IndexT>   constrained_bodies;
     cuda_tool::DeviceBuffer<Vector12> aim_transforms;
@@ -198,6 +210,10 @@ class SoftTransformConstraint final : public AffineBodyConstraint
 
     void do_init(AffineBodyAnimator::FilteredInfo& info) override
     {
+        info.for_each(
+            world().scene().geometries(),
+            [&](const AffineBodyDynamics::ForEachInfo&, geometry::SimplicialComplex& sc)
+            { frame_controls.emplace_back(sc, "instances", "aim_transform"); });
         do_step(info);  // do the same thing as do_step
     }
 
@@ -213,6 +229,7 @@ class SoftTransformConstraint final : public AffineBodyConstraint
         h_strength_ratios.clear();
 
         IndexT current_body_offset = 0;
+        SizeT  geometry_index      = 0;
         info.for_each(
             geo_slots,
             [&](geometry::SimplicialComplex& sc)
@@ -225,7 +242,8 @@ class SoftTransformConstraint final : public AffineBodyConstraint
                 auto strength_ratio = sc.instances().find<Vector2>("strength_ratio");
 
                 return zip(is_constrained->view(),
-                           aim_transform->view(),
+                           frame_controls[geometry_index++].values(
+                               engine().frame(), aim_transform->view()),
                            strength_ratio->view());
             },
             [&](const ForEachInfo& I, auto&& values)
@@ -274,12 +292,12 @@ class SoftTransformConstraint final : public AffineBodyConstraint
 
     void do_report_extent(AffineBodyAnimator::ReportExtentInfo& info) override
     {
-        info.energy_count(h_constrained_bodies.size());
-        info.gradient_count(h_constrained_bodies.size());
+        info.energy_count(constrained_bodies.size());
+        info.gradient_count(constrained_bodies.size());
         if(info.gradient_only())
             return;
 
-        info.hessian_count(h_constrained_bodies.size());
+        info.hessian_count(constrained_bodies.size());
     }
 
     void do_compute_energy(AffineBodyAnimator::ComputeEnergyInfo& info) override
@@ -288,7 +306,7 @@ class SoftTransformConstraint final : public AffineBodyConstraint
         if(n > 0)
         {
             auto k = soft_transform_constraint_compute_energy_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
                 info.substep_ratio(),
                 constrained_bodies.view(),
                 info.qs(),
@@ -309,7 +327,7 @@ class SoftTransformConstraint final : public AffineBodyConstraint
         if(n > 0)
         {
             auto k = soft_transform_constraint_compute_gradient_hessian_k1_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
                 info.substep_ratio(),
                 constrained_bodies.view(),
                 info.qs(),
@@ -329,7 +347,7 @@ class SoftTransformConstraint final : public AffineBodyConstraint
         if(n > 0)
         {
             auto k = soft_transform_constraint_compute_gradient_hessian_k2_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
                 constrained_bodies.view(),
                 strength_ratios.view(),
                 info.body_masses(),
@@ -349,14 +367,48 @@ class SoftTransformConstraint final : public AffineBodyConstraint
                           "Soft transform target buffer contains {} bodies, but constrained body {} is required.",
                           buffer_view.size(),
                           required_count == 0 ? 0 : required_count - 1);
-        external_aim_transforms = buffer_view;
+        const Matrix4x4* prev_ptr = external_targets();
+        external_aim_transforms   = buffer_view;
+        if(external_targets() != prev_ptr)
+            cuda_tool::details::bump_device_allocation_epoch();
     }
 
-    void unbind_aim_transforms() { external_aim_transforms = {}; }
+    void unbind_aim_transforms()
+    {
+        if(external_aim_transforms)
+        {
+            external_aim_transforms = {};
+            cuda_tool::details::bump_device_allocation_epoch();
+        }
+    }
 
     bool has_bound_aim_transforms() const
     {
         return external_aim_transforms.operator bool();
+    }
+
+    cuda_tool::CBufferView<Vector12> effective_aim_transforms(
+        cuda_tool::DeviceBuffer<Vector12>& scratch) const
+    {
+        if(!external_aim_transforms)
+            return aim_transforms.cview();
+        const int n = static_cast<int>(constrained_bodies.size());
+        scratch.resize_discard(n);
+        if(n > 0)
+        {
+            auto k = gather_external_aim_transforms_kernel;
+            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k)>>>(
+                constrained_bodies.cview(), external_targets(), scratch.view(), n);
+        }
+        return scratch.cview();
+    }
+
+    void restore_external_aim_transforms(backend::BufferView buffer_view)
+    {
+        const Matrix4x4* prev_ptr = external_targets();
+        external_aim_transforms   = buffer_view;
+        if(external_targets() != prev_ptr)
+            cuda_tool::details::bump_device_allocation_epoch();
     }
 };
 
@@ -376,4 +428,13 @@ bool SoftTransformConstraintAccessorFeatureOverrider::do_has_bound_aim_transform
 }
 
 REGISTER_SIM_SYSTEM(SoftTransformConstraint);
+
+class SoftTransformConstraintAdjoint final : public SoftTransformAdjoint<SoftTransformConstraint>
+{
+    using Base = SoftTransformAdjoint<SoftTransformConstraint>;
+
+  public:
+    using Base::Base;
+};
+REGISTER_SIM_SYSTEM(SoftTransformConstraintAdjoint);
 }  // namespace uipc::backend::cuda

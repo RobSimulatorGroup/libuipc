@@ -3,9 +3,7 @@ import sys
 import shutil
 import argparse as ap
 import pathlib
-import pybind11_stubgen as stubgen
 import subprocess as sp
-import optional_import # help stubgen to detect optional modules' api
 
 def is_option_on(option: str):
     # convert the option to uppercase
@@ -51,11 +49,17 @@ Ref: https://stackoverflow.com/questions/19024259/how-to-change-the-build-type-t
     
     return ret_config
 
-def clear_binary_python_dir(binary_dir):
-    binary_python_dir = binary_dir / 'python'
+def python_staging_dir(binary_dir, proj_dir):
+    stage = binary_dir.resolve() / 'python'
+    source = (proj_dir / 'python').resolve()
+    if stage.resolve() != stage or stage == source or stage in source.parents or source in stage.parents:
+        raise ValueError(f"Unsafe Python staging directory {stage} for source tree {source}")
+    return stage
+
+def clear_binary_python_dir(binary_python_dir):
     if os.path.exists(binary_python_dir):
         print(f'Clearing binary python directory: {binary_python_dir}')
-        shutil.rmtree(binary_python_dir, ignore_errors=True)
+        shutil.rmtree(binary_python_dir)
     os.makedirs(binary_python_dir, exist_ok=True)
 
 def copy_python_source_code(proj_dir, bin_dir):
@@ -96,31 +100,15 @@ def copy_shared_libs(config:str, binary_dir:pathlib.Path, pyuipc_lib:pathlib.Pat
 
     return target_dir
 
-def generate_uipc_stubs(binary_dir):
+def generate_build_stubs(binary_dir):
+    import optional_import
+    from pyuipc_stubgen import generate_uipc_stubs
+
     optional_import.EnabledModules.report()
-    PACKAGE_NAME = 'uipc'
-
     typings_dir = binary_dir / 'python' / 'src'
-    
-    # clear the .pyi files in the typings directory
-    typings_folder = typings_dir / PACKAGE_NAME
-    for file in typings_folder.rglob('*.pyi'):
-        print(f'Clear {file}')
-        os.remove(file)
-
-    # generate the stubs
     print(f'Try generating stubs to {typings_dir}')
-    sys.path.append(str(typings_dir))
-    
     flush_info()
-    
-    args = ['-o', str(typings_dir), PACKAGE_NAME, "--ignore-unresolved-names","json"]
-
-    try:
-        stubgen.main(args)
-    except Exception as e:
-        print(f'Error generating stubs: {e}')
-        sys.exit(1)
+    generate_uipc_stubs(typings_dir, typings_dir)
 
 def uninstall_package():
     # check if the package is installed
@@ -155,13 +143,14 @@ if __name__ == '__main__':
     pyuipc_lib = pathlib.Path(args.target)
     binary_dir = pathlib.Path(args.binary_dir)
     proj_dir = pathlib.Path(args.project_dir)
+    stage = python_staging_dir(binary_dir, proj_dir)
 
     # clean up the old package, avoid polluting the stub generation
     print(f'Cleaning up the old package:')
     uninstall_package()
 
     print(f'Clearing binary python directory: {binary_dir}')
-    clear_binary_python_dir(binary_dir)
+    clear_binary_python_dir(stage)
     flush_info()
 
     print(f'Copying package code to the target directory:')
@@ -174,7 +163,7 @@ if __name__ == '__main__':
     flush_info()
 
     print(f'Generating stubs:')
-    generate_uipc_stubs(binary_dir)
+    generate_build_stubs(binary_dir)
     flush_info()
     
     if not is_option_on(args.build_wheel):

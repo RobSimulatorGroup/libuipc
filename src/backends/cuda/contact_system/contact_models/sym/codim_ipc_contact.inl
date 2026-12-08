@@ -30,10 +30,10 @@ xi:
     -> Matrix([[xi]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(xi, 2);
-    auto x1 = std::pow(dHat, 2) + 2 * dHat * xi;
+    auto x0 = uipc::backend::cuda::sym_math::sq(xi);
+    auto x1 = uipc::backend::cuda::sym_math::sq(dHat) + 2 * dHat * xi;
     /* Simplified Expr */
-    R = -kappa * std::pow(D - x0 - x1, 2) * log((D - x0) / x1);
+    R = -kappa * uipc::backend::cuda::sym_math::sq(D - x0 - x1) * log((D - x0) / x1);
 }
 template <typename T>
 __host__ __device__ void dKappaBarrierWithThicknessdD(
@@ -63,14 +63,14 @@ xi:
     -> Matrix([[xi]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(xi, 2);
+    auto x0 = uipc::backend::cuda::sym_math::sq(xi);
     auto x1 = D - x0;
-    auto x2 = std::pow(dHat, 2);
+    auto x2 = uipc::backend::cuda::sym_math::sq(dHat);
     auto x3 = dHat * xi;
     auto x4 = x2 + 2 * x3;
     /* Simplified Expr */
     R = -kappa * (2 * D - 2 * x0 - 2 * x2 - 4 * x3) * log(x1 / x4)
-        - kappa * std::pow(D - x0 - x4, 2) / x1;
+        - kappa * uipc::backend::cuda::sym_math::sq(D - x0 - x4) / x1;
 }
 template <typename T>
 __host__ __device__ void ddKappaBarrierWithThicknessddD(
@@ -100,15 +100,16 @@ xi:
     -> Matrix([[xi]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(xi, 2);
+    auto x0 = uipc::backend::cuda::sym_math::sq(xi);
     auto x1 = D - x0;
-    auto x2 = std::pow(dHat, 2);
+    auto x2 = uipc::backend::cuda::sym_math::sq(dHat);
     auto x3 = dHat * xi;
     auto x4 = x2 + 2 * x3;
     auto x5 = 2 * kappa;
     /* Simplified Expr */
-    R = kappa * std::pow(D - x0 - x4, 2) / std::pow(x1, 2) - x5 * log(x1 / x4)
-        - x5 * (2 * D - 2 * x0 - 2 * x2 - 4 * x3) / x1;
+    R = kappa * uipc::backend::cuda::sym_math::sq(D - x0 - x4)
+            / uipc::backend::cuda::sym_math::sq(x1)
+        - x5 * log(x1 / x4) - x5 * (2 * D - 2 * x0 - 2 * x2 - 4 * x3) / x1;
 }
 template <typename T>
 __host__ __device__ void KappaBarrierLog2(T& R, const T& kappa, const T& D, const T& dHat)
@@ -134,9 +135,10 @@ dHat:
     -> Matrix([[dHat]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(dHat, 2);
+    auto x0 = uipc::backend::cuda::sym_math::sq(dHat);
     /* Simplified Expr */
-    R = kappa * std::pow(D - x0, 2) * std::pow(log(D / x0), 2);
+    R = kappa * uipc::backend::cuda::sym_math::sq(D - x0)
+        * uipc::backend::cuda::sym_math::sq(log(D / x0));
 }
 template <typename T>
 __host__ __device__ void dKappaBarrierLog2dD(T& R, const T& kappa, const T& D, const T& dHat)
@@ -162,11 +164,11 @@ dHat:
     -> Matrix([[dHat]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(dHat, 2);
+    auto x0 = uipc::backend::cuda::sym_math::sq(dHat);
     auto x1 = log(D / x0);
     /* Simplified Expr */
-    R = kappa * std::pow(x1, 2) * (2 * D - 2 * x0)
-        + 2 * kappa * x1 * std::pow(D - x0, 2) / D;
+    R = kappa * uipc::backend::cuda::sym_math::sq(x1) * (2 * D - 2 * x0)
+        + 2 * kappa * x1 * uipc::backend::cuda::sym_math::sq(D - x0) / D;
 }
 template <typename T>
 __host__ __device__ void ddKappaBarrierLog2ddD(T& R, const T& kappa, const T& D, const T& dHat)
@@ -192,12 +194,14 @@ dHat:
     -> Matrix([[dHat]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(dHat, 2);
+    auto x0 = uipc::backend::cuda::sym_math::sq(dHat);
     auto x1 = log(D / x0);
     auto x2 = 2 * kappa;
-    auto x3 = x2 * std::pow(D - x0, 2) / std::pow(D, 2);
+    auto x3 = x2 * uipc::backend::cuda::sym_math::sq(D - x0)
+              / uipc::backend::cuda::sym_math::sq(D);
     /* Simplified Expr */
-    R = std::pow(x1, 2) * x2 - x1 * x3 + x3 + 4 * kappa * x1 * (2 * D - 2 * x0) / D;
+    R = uipc::backend::cuda::sym_math::sq(x1) * x2 - x1 * x3 + x3
+        + 4 * kappa * x1 * (2 * D - 2 * x0) / D;
 }
 template <typename T>
 __host__ __device__ void KappaBarrierLog2WithThickness(
@@ -227,10 +231,11 @@ xi:
     -> Matrix([[xi]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(xi, 2);
-    auto x1 = std::pow(dHat, 2) + 2 * dHat * xi;
+    auto x0 = uipc::backend::cuda::sym_math::sq(xi);
+    auto x1 = uipc::backend::cuda::sym_math::sq(dHat) + 2 * dHat * xi;
     /* Simplified Expr */
-    R = kappa * std::pow(D - x0 - x1, 2) * std::pow(log((D - x0) / x1), 2);
+    R = kappa * uipc::backend::cuda::sym_math::sq(D - x0 - x1)
+        * uipc::backend::cuda::sym_math::sq(log((D - x0) / x1));
 }
 template <typename T>
 __host__ __device__ void dKappaBarrierLog2WithThicknessdD(
@@ -261,14 +266,14 @@ xi:
 *****************************************************************************************************************************/
     /* Sub Exprs */
     auto x0 = dHat * xi;
-    auto x1 = std::pow(dHat, 2);
-    auto x2 = std::pow(xi, 2);
+    auto x1 = uipc::backend::cuda::sym_math::sq(dHat);
+    auto x2 = uipc::backend::cuda::sym_math::sq(xi);
     auto x3 = D - x2;
     auto x4 = 2 * x0 + x1;
     auto x5 = log(x3 / x4);
     /* Simplified Expr */
-    R = kappa * std::pow(x5, 2) * (2 * D - 4 * x0 - 2 * x1 - 2 * x2)
-        + 2 * kappa * x5 * std::pow(D - x2 - x4, 2) / x3;
+    R = kappa * uipc::backend::cuda::sym_math::sq(x5) * (2 * D - 4 * x0 - 2 * x1 - 2 * x2)
+        + 2 * kappa * x5 * uipc::backend::cuda::sym_math::sq(D - x2 - x4) / x3;
 }
 template <typename T>
 __host__ __device__ void ddKappaBarrierLog2WithThicknessddD(
@@ -298,17 +303,30 @@ xi:
     -> Matrix([[xi]])
 *****************************************************************************************************************************/
     /* Sub Exprs */
-    auto x0 = std::pow(xi, 2);
+    auto x0 = uipc::backend::cuda::sym_math::sq(xi);
     auto x1 = D - x0;
-    auto x2 = std::pow(dHat, 2);
+    auto x2 = uipc::backend::cuda::sym_math::sq(dHat);
     auto x3 = dHat * xi;
     auto x4 = x2 + 2 * x3;
     auto x5 = log(x1 / x4);
     auto x6 = 2 * kappa;
-    auto x7 = x6 * std::pow(D - x0 - x4, 2) / std::pow(x1, 2);
+    auto x7 = x6 * uipc::backend::cuda::sym_math::sq(D - x0 - x4)
+              / uipc::backend::cuda::sym_math::sq(x1);
     /* Simplified Expr */
     R = 4 * kappa * x5 * (2 * D - 2 * x0 - 2 * x2 - 4 * x3) / x1
-        + std::pow(x5, 2) * x6 - x5 * x7 + x7;
+        + uipc::backend::cuda::sym_math::sq(x5) * x6 - x5 * x7 + x7;
+}
+
+/* The barrier is defined piecewise -- b(D) = 0 for D >= (dHat+xi)^2. The symbolic log^2
+ * expressions below are only valid inside the active domain (for D > (dHat+xi)^2 they are small
+ * but nonzero). At the bound b, b' and b'' all vanish (high-order zero), so returning 0 there is
+ * the exact value, not an approximation, and it keeps energy/gradient/Hessian consistent when a
+ * pair that the collision filter classified as active is re-evaluated an ulp outside the domain. */
+template <typename T>
+__host__ __device__ bool barrier_inactive(const T& D, const T& dHat, const T& xi)
+{
+    const T upper = xi + dHat;  // same expression as D_range() in utils/codim_thickness.h
+    return D >= upper * upper;
 }
 
 /* Dispatcher: stiff log^2 barrier (Stiff-GIPC design). xi == 0 -> plain log^2 form;
@@ -318,7 +336,9 @@ xi:
 template <typename T>
 __host__ __device__ void KappaBarrier(T& R, const T& kappa, const T& D, const T& dHat, const T& xi)
 {
-    if(xi == 0.0)
+    if(barrier_inactive(D, dHat, xi))
+        R = T(0);
+    else if(xi == 0.0)
         KappaBarrierLog2(R, kappa, D, dHat);
     else
         KappaBarrierLog2WithThickness(R, kappa, D, dHat, xi);
@@ -326,7 +346,9 @@ __host__ __device__ void KappaBarrier(T& R, const T& kappa, const T& D, const T&
 template <typename T>
 __host__ __device__ void dKappaBarrierdD(T& R, const T& kappa, const T& D, const T& dHat, const T& xi)
 {
-    if(xi == 0.0)
+    if(barrier_inactive(D, dHat, xi))
+        R = T(0);
+    else if(xi == 0.0)
         dKappaBarrierLog2dD(R, kappa, D, dHat);
     else
         dKappaBarrierLog2WithThicknessdD(R, kappa, D, dHat, xi);
@@ -334,7 +356,9 @@ __host__ __device__ void dKappaBarrierdD(T& R, const T& kappa, const T& D, const
 template <typename T>
 __host__ __device__ void ddKappaBarrierddD(T& R, const T& kappa, const T& D, const T& dHat, const T& xi)
 {
-    if(xi == 0.0)
+    if(barrier_inactive(D, dHat, xi))
+        R = T(0);
+    else if(xi == 0.0)
         ddKappaBarrierLog2ddD(R, kappa, D, dHat);
     else
         ddKappaBarrierLog2WithThicknessddD(R, kappa, D, dHat, xi);

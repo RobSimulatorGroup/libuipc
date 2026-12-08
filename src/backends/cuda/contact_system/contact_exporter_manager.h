@@ -13,6 +13,7 @@
 namespace uipc::backend::cuda
 {
 class ContactExporter;
+class GlobalDyTopoEffectManager;
 
 class ContactExporterManager final : public SimSystem
 {
@@ -35,11 +36,22 @@ class ContactExporterManager final : public SimSystem
     unordered_map<std::string, ContactExporter*> m_exporter_map;
     SimSystemSlotCollection<ContactExporter>     m_contact_exporters;
     vector<std::string>                          m_contact_prim_types;
+    GlobalDyTopoEffectManager* m_dytopo_effect_manager        = nullptr;
+    SizeT                      m_replayed_frame               = 0;
+    bool                       m_replay_invalidated           = false;
+    SizeT                      m_gradients_advance_generation = 0;
+    SizeT                      m_hessians_advance_generation  = 0;
+
+    friend class GlobalAdjointMethodReplayer;
+    void invalidate_after_replay() noexcept;
 
     friend class ContactExporter;
     void add_exporter(ContactExporter* exporter);
 
-    ContactExporter* find_exporter(std::string_view prim_type) const;
+    void             restore_after_replay();
+    void             refresh_contact_gradients();
+    void             refresh_contact_hessians();
+    ContactExporter* prepare_export(std::string_view prim_type, geometry::Geometry& geo);
     void _create_prim_type_on_geo(std::string_view prim_type, geometry::Geometry& geo);
 };
 }  // namespace uipc::backend::cuda

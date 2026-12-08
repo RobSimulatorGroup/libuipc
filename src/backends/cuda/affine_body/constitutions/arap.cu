@@ -1,5 +1,31 @@
+/*
+ * NVIDIA contributions: side-stream launches.
+ *
+ * The NVIDIA notice applies to the contributions described above, not to the
+ * pre-existing libuipc or other contributors' code.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #include <sim_system.h>
+#include <sim_engine.h>
 #include <affine_body/constitutions/arap_function.h>
+#include <affine_body/constitutions/shape_stiffness_adjoint.h>
 #include <affine_body/affine_body_constitution.h>
 #include <affine_body/affine_body_dynamics.h>
 #include <uipc/common/enumerate.h>
@@ -12,6 +38,14 @@ namespace uipc::backend::cuda
 namespace
 {
     namespace abd_arap = sym::abd_arap;
+
+    struct ArapGradient
+    {
+        __device__ static void gradient(Vector9& out, const Vector12& q)
+        {
+            abd_arap::dEdq(out, Float{1}, q);
+        }
+    };
 
     __global__ void arap_compute_energy_kernel(cuda_tool::BufferView<Float> shape_energies,
                                                cuda_tool::CBufferView<Vector12> qs,
@@ -43,6 +77,7 @@ namespace
         cuda_tool::CBufferView<Float>      kappas,
         Float                              dt,
         bool                               gradient_only,
+        bool                               project_hessian,
         int                                n)
     {
         int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -66,7 +101,7 @@ namespace
             return;
 
         Matrix9x9 H9x9;
-        abd_arap::ddEddq(H9x9, kappa, q);
+        abd_arap::ddEddq(H9x9, kappa, q, project_hessian);
         H.block<9, 9>(3, 3) = H9x9 * Vdt2;
 
         hessians(i) = H;
@@ -84,7 +119,19 @@ class ARAP final : public AffineBodyConstitution
 
     cuda_tool::DeviceBuffer<Float> kappas;
 
-    virtual void do_build(AffineBodyConstitution::BuildInfo& info) override {}
+    AffineShapeStiffnessAdjoint<ArapGradient> stiffness_adjoint;
+
+    virtual void do_build(AffineBodyConstitution::BuildInfo& info) override
+    {
+        if(auto* manager = find<GlobalDiffSimManager>())
+            stiffness_adjoint.register_callbacks(
+                *manager,
+                *this,
+                require<AffineBodyDynamics>(),
+                kappas,
+                world().scene().dt(),
+                [this] { return world().scene().diff_sim().parameters().view(); });
+    }
 
     U64 get_uid() const override { return ConstitutionUID; }
 
@@ -105,6 +152,7 @@ class ARAP final : public AffineBodyConstitution
             { h_kappas[I.global_index()] = kappa; });
 
         _build_on_device();
+        stiffness_adjoint.init(info, world());
     }
 
     void _build_on_device()
@@ -126,7 +174,7 @@ class ARAP final : public AffineBodyConstitution
         if(n > 0)
         {
             auto k = arap_compute_energy_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
                 info.energies(), info.qs(), kappas.cview(), info.volumes(), info.dt(), n);
         }
     }
@@ -140,7 +188,7 @@ class ARAP final : public AffineBodyConstitution
         if(n > 0)
         {
             auto k = arap_compute_gradient_hessian_kernel;
-            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, nullptr>>>(
+            k<<<cuda_tool::best_grid_dim(n, k), cuda_tool::best_block_dim(k), 0, info.stream()>>>(
                 info.qs(),
                 info.volumes(),
                 info.gradients(),
@@ -148,6 +196,7 @@ class ARAP final : public AffineBodyConstitution
                 kappas.cview(),
                 info.dt(),
                 gradient_only,
+                !engine().is_backward(),
                 n);
         }
     }

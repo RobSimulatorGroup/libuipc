@@ -1,17 +1,438 @@
+/*
+ * NVIDIA contributions: PinnedHostBuffer, ReadbackBuffer with mapped
+ * read-backs, store_value and the device allocation epoch.
+ *
+ * The NVIDIA notice applies to the contributions described above, not to the
+ * pre-existing libuipc or other contributors' code.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #pragma once
 #include <cuda_tool/stream.h>
 #include <cuda_tool/view.h>
 #include <cuda_tool/view_nd.h>
 #include <cuda_tool/launch.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace uipc::backend::cuda_tool
 {
 namespace details
 {
+    template <typename U, typename = void>
+    struct has_static_zero : std::false_type
+    {
+    };
+
+    template <typename U>
+    struct has_static_zero<U, std::void_t<decltype(U::Zero())>>
+        : std::bool_constant<std::is_convertible_v<decltype(U::Zero()), U>>
+    {
+    };
+
+    // See device_allocation_epoch().
+    inline std::atomic<std::uint64_t> device_allocation_epoch{0};
+    inline void                       bump_device_allocation_epoch() noexcept
+    {
+        device_allocation_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Event-gated device buffer pool: avoids synchronous cudaFree GPU-drain
+    // stalls when dynamic buffers grow or release during simulation, while
+    // keeping every returned pointer immediately safe for all streams
+    // (including SideStream::fork_marked and LazySideStream) because blocks
+    // are only recycled after their recorded release event has completed.
+    class DeviceBufferPool
+    {
+      public:
+        static constexpr size_t kMinBlockBytes       = 256;
+        static constexpr size_t kMaxPooledBlockBytes = 128ULL << 20;  // 128 MB
+        static constexpr size_t kMaxCachedBytes      = 256ULL << 20;  // 256 MB
+
+        ~DeviceBufferPool() = default;
+
+        void* allocate(size_t bytes, size_t& out_alloc_bytes, int& out_device)
+        {
+            int dev = 0;
+            CUDA_TOOL_CHECK(cudaGetDevice(&dev));
+            out_device = dev;
+
+            const bool         capturing = is_any_capture_active();
+            const size_t       rounded   = round_up_size(bytes);
+            std::vector<void*> deferred_to_free;
+            void*              reused_ptr = nullptr;
+            if(rounded <= kMaxPooledBlockBytes)
+            {
+                std::lock_guard lock(m_mutex);
+                auto&           dp = m_devices[dev];
+                if(!capturing && !dp.deferred_frees.empty())
+                    deferred_to_free.swap(dp.deferred_frees);
+                drain_pending_locked(dp);
+
+                auto it = dp.ready.lower_bound(rounded);
+                if(it != dp.ready.end() && it->first <= rounded + rounded / 2)
+                {
+                    reused_ptr = it->second.back();
+                    it->second.pop_back();
+                    out_alloc_bytes = it->first;
+                    dp.cached_bytes -= out_alloc_bytes;
+                    if(it->second.empty())
+                        dp.ready.erase(it);
+                }
+            }
+            else if(!capturing)
+            {
+                std::lock_guard lock(m_mutex);
+                auto            it = m_devices.find(dev);
+                if(it != m_devices.end() && !it->second.deferred_frees.empty())
+                    deferred_to_free.swap(it->second.deferred_frees);
+            }
+
+            free_raw_list(deferred_to_free, dev);
+            if(reused_ptr)
+                return reused_ptr;
+
+            out_alloc_bytes = rounded;
+            void*       ptr = nullptr;
+            cudaError_t err = cudaMalloc(&ptr, rounded);
+            if(err == cudaErrorMemoryAllocation)
+            {
+                (void)cudaGetLastError();
+                trim_device(dev);
+                err = cudaMalloc(&ptr, rounded);
+            }
+            CUDA_TOOL_CHECK(err);
+            return ptr;
+        }
+
+        void deallocate(void* ptr, size_t alloc_bytes, int device, cudaStream_t s) noexcept
+        {
+            if(!ptr)
+                return;
+
+            int cur_dev = 0;
+            if(cudaGetDevice(&cur_dev) != cudaSuccess)
+            {
+                (void)cudaGetLastError();
+                return;  // CUDA runtime unloading
+            }
+            const int owner_dev = device >= 0 ? device : cur_dev;
+
+            // Never record pool events onto a capturing stream or issue synchronous
+            // cudaFree while thread-local stream capture is active.
+            if(is_stream_capturing(s) || is_any_capture_active())
+            {
+                std::lock_guard lock(m_mutex);
+                m_devices[owner_dev].deferred_frees.push_back(ptr);
+                return;
+            }
+
+            if(alloc_bytes == 0 || alloc_bytes > kMaxPooledBlockBytes || owner_dev != cur_dev)
+            {
+                free_one_raw(ptr, owner_dev);
+                return;
+            }
+            const int dev = cur_dev;
+
+            std::vector<void*>        to_free;
+            std::vector<PendingEntry> pending_to_free;
+            {
+                std::lock_guard lock(m_mutex);
+                auto&           dp = m_devices[dev];
+                if(!dp.deferred_frees.empty())
+                    to_free.swap(dp.deferred_frees);
+
+                cudaEvent_t ev = nullptr;
+                if(!dp.free_events.empty())
+                {
+                    ev = dp.free_events.back();
+                    dp.free_events.pop_back();
+                }
+                else
+                {
+                    if(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess)
+                    {
+                        (void)cudaGetLastError();
+                        ev = nullptr;
+                    }
+                }
+
+                if(!ev)
+                {
+                    to_free.push_back(ptr);
+                }
+                else
+                {
+                    cudaError_t rec_err = cudaEventRecord(ev, s);
+                    if(rec_err != cudaSuccess)
+                    {
+                        (void)cudaGetLastError();
+                        dp.free_events.push_back(ev);
+                        if(rec_err != cudaErrorCudartUnloading)
+                            to_free.push_back(ptr);
+                    }
+                    else
+                    {
+                        dp.pending.push_back(PendingEntry{ptr, alloc_bytes, ev});
+                        dp.cached_bytes += alloc_bytes;
+                        drain_pending_locked(dp);
+
+                        if(dp.cached_bytes > kMaxCachedBytes)
+                        {
+                            evict_ready_locked(dp, to_free);
+                            evict_pending_locked(dp, pending_to_free);
+                        }
+                    }
+                }
+            }
+
+            free_raw_list(to_free, dev);
+            for(auto& e : pending_to_free)
+            {
+                if(e.ev)
+                {
+                    if(cudaEventSynchronize(e.ev) != cudaSuccess)
+                        (void)cudaGetLastError();
+                    if(cudaEventDestroy(e.ev) != cudaSuccess)
+                        (void)cudaGetLastError();
+                }
+                if(e.ptr)
+                    free_one_raw(e.ptr, dev);
+            }
+        }
+
+        void trim_device(int dev) noexcept
+        {
+            int cur_dev = -1;
+            if(cudaGetDevice(&cur_dev) != cudaSuccess)
+            {
+                (void)cudaGetLastError();
+                return;
+            }
+            if(is_any_capture_active())
+                return;
+
+            std::vector<void*>        ready_to_free;
+            std::vector<PendingEntry> pending_to_free;
+            std::vector<cudaEvent_t>  events_to_destroy;
+            {
+                std::lock_guard lock(m_mutex);
+                auto            it = m_devices.find(dev);
+                if(it == m_devices.end())
+                    return;
+                auto& dp = it->second;
+                ready_to_free.swap(dp.deferred_frees);
+                for(auto& [sz, list] : dp.ready)
+                {
+                    for(void* p : list)
+                    {
+                        ready_to_free.push_back(p);
+                    }
+                }
+                dp.ready.clear();
+                pending_to_free.swap(dp.pending);
+                dp.cached_bytes = 0;
+                events_to_destroy.swap(dp.free_events);
+            }
+
+            const bool switched =
+                (dev >= 0 && dev != cur_dev && cudaSetDevice(dev) == cudaSuccess);
+            if(!switched)
+                (void)cudaGetLastError();
+
+            free_raw_list(ready_to_free, dev);
+            for(auto& e : pending_to_free)
+            {
+                if(e.ev)
+                {
+                    if(cudaEventSynchronize(e.ev) != cudaSuccess)
+                        (void)cudaGetLastError();
+                    if(cudaEventDestroy(e.ev) != cudaSuccess)
+                        (void)cudaGetLastError();
+                }
+                if(e.ptr)
+                    free_one_raw(e.ptr, dev);
+            }
+            for(auto ev : events_to_destroy)
+            {
+                if(cudaEventDestroy(ev) != cudaSuccess)
+                    (void)cudaGetLastError();
+            }
+
+            if(switched && cudaSetDevice(cur_dev) != cudaSuccess)
+                (void)cudaGetLastError();
+        }
+
+        void trim_current_device() noexcept
+        {
+            int dev = 0;
+            if(cudaGetDevice(&dev) == cudaSuccess)
+                trim_device(dev);
+            else
+                (void)cudaGetLastError();
+        }
+
+      private:
+        struct PendingEntry
+        {
+            void*       ptr   = nullptr;
+            size_t      bytes = 0;
+            cudaEvent_t ev    = nullptr;
+        };
+
+        struct DevicePool
+        {
+            std::map<size_t, std::vector<void*>> ready;
+            std::vector<PendingEntry>            pending;
+            std::vector<cudaEvent_t>             free_events;
+            std::vector<void*>                   deferred_frees;
+            size_t                               cached_bytes = 0;
+        };
+
+        static bool is_stream_capturing(cudaStream_t s) noexcept
+        {
+            cudaStreamCaptureStatus st  = cudaStreamCaptureStatusNone;
+            const cudaError_t       err = cudaStreamIsCapturing(s, &st);
+            if(err == cudaSuccess)
+                return st != cudaStreamCaptureStatusNone;
+            (void)cudaGetLastError();
+            // Querying the legacy default stream while a blocking stream on the
+            // same device is capturing returns cudaErrorStreamCaptureImplicit
+            // without invalidating the active capture.
+            return err == cudaErrorStreamCaptureImplicit;
+        }
+
+        static bool is_any_capture_active() noexcept
+        {
+            return is_stream_capturing(nullptr) || is_stream_capturing(cudaStreamPerThread);
+        }
+
+        void free_one_raw(void* ptr, int dev) noexcept
+        {
+            if(!ptr)
+                return;
+            cudaError_t err = cudaFree(ptr);
+            if(err != cudaSuccess)
+            {
+                (void)cudaGetLastError();
+                if(err == cudaErrorStreamCaptureUnsupported)
+                {
+                    std::lock_guard lock(m_mutex);
+                    m_devices[dev].deferred_frees.push_back(ptr);
+                }
+            }
+        }
+
+        void free_raw_list(const std::vector<void*>& list, int dev) noexcept
+        {
+            for(void* p : list)
+                free_one_raw(p, dev);
+        }
+
+        static size_t round_up_size(size_t bytes) noexcept
+        {
+            if(bytes <= kMinBlockBytes)
+                return kMinBlockBytes;
+            if(bytes <= 1024)
+                return (bytes + 255) & ~size_t{255};
+            unsigned msb = 0;
+            size_t   v   = bytes - 1;
+            while(v >>= 1)
+                ++msb;
+            const size_t step = size_t{1} << (msb - 2);
+            if(bytes > std::numeric_limits<size_t>::max() - (step - 1))
+                return bytes;
+            return (bytes + step - 1) & ~(step - 1);
+        }
+
+        void drain_pending_locked(DevicePool& dp) noexcept
+        {
+            size_t write = 0;
+            for(size_t i = 0; i < dp.pending.size(); ++i)
+            {
+                auto&       e = dp.pending[i];
+                cudaError_t q = cudaEventQuery(e.ev);
+                if(q == cudaSuccess)
+                {
+                    dp.ready[e.bytes].push_back(e.ptr);
+                    dp.free_events.push_back(e.ev);
+                }
+                else
+                {
+                    if(q != cudaErrorNotReady)
+                        (void)cudaGetLastError();
+                    dp.pending[write++] = e;
+                }
+            }
+            dp.pending.resize(write);
+        }
+
+        void evict_ready_locked(DevicePool& dp, std::vector<void*>& to_free) noexcept
+        {
+            while(dp.cached_bytes > kMaxCachedBytes / 2 && !dp.ready.empty())
+            {
+                auto  it  = std::prev(dp.ready.end());
+                void* ptr = it->second.back();
+                it->second.pop_back();
+                dp.cached_bytes -= it->first;
+                to_free.push_back(ptr);
+                if(it->second.empty())
+                    dp.ready.erase(it);
+            }
+        }
+
+        void evict_pending_locked(DevicePool& dp, std::vector<PendingEntry>& pending_to_free) noexcept
+        {
+            size_t drop = 0;
+            while(dp.cached_bytes > kMaxCachedBytes && drop < dp.pending.size())
+            {
+                auto& e = dp.pending[drop++];
+                dp.cached_bytes -= e.bytes;
+                pending_to_free.push_back(e);
+            }
+            if(drop > 0)
+                dp.pending.erase(dp.pending.begin(),
+                                 dp.pending.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+
+        std::mutex                          m_mutex;
+        std::unordered_map<int, DevicePool> m_devices;
+    };
+
+    // Immortal singleton: avoids static destruction order fiasco with
+    // thread_local CUB workspaces and avoids calling CUDA APIs inside Windows
+    // DllMain during process teardown. Call trim_device_buffer_pool() to
+    // explicitly release cached memory while the CUDA context is active.
+    inline DeviceBufferPool& device_buffer_pool()
+    {
+        static DeviceBufferPool* pool = new DeviceBufferPool();
+        return *pool;
+    }
+
     // raw template kernels backing BufferLaunch (no lambda machinery)
     template <typename T>
     __global__ void buffer_fill_kernel(BufferView<T> dst, T value)
@@ -32,13 +453,32 @@ namespace details
     }
 }  // namespace details
 
+// Counts every change of the device memory a DeviceVar or DeviceVector holds:
+// an allocation, a free and a move to another object. Work recorded with
+// buffer pointers (a cached CUDA graph) stays valid while it is unchanged.
+inline std::uint64_t device_allocation_epoch() noexcept
+{
+    return details::device_allocation_epoch.load(std::memory_order_relaxed);
+}
+
+// Releases all cached idle/pending buffers held by the current device's
+// event-gated DeviceVector pool back to the CUDA runtime.
+inline void trim_device_buffer_pool() noexcept
+{
+    details::device_buffer_pool().trim_current_device();
+}
+
 // A single element in device memory (replacement for muda::DeviceVar).
 template <typename T>
 class DeviceVar
 {
   public:
     using value_type = T;
-    DeviceVar() { CUDA_TOOL_CHECK(cudaMalloc(&m_data, sizeof(T))); }
+    DeviceVar()
+    {
+        CUDA_TOOL_CHECK(cudaMalloc(&m_data, sizeof(T)));
+        details::bump_device_allocation_epoch();
+    }
     explicit DeviceVar(const T& value)
         : DeviceVar()
     {
@@ -47,12 +487,16 @@ class DeviceVar
     ~DeviceVar()
     {
         if(m_data)
+        {
             cudaFree(m_data);
+            details::bump_device_allocation_epoch();
+        }
     }
     DeviceVar(DeviceVar&& o) noexcept
         : m_data(o.m_data)
     {
         o.m_data = nullptr;
+        details::bump_device_allocation_epoch();
     }
     DeviceVar& operator=(DeviceVar&& o) noexcept
     {
@@ -62,6 +506,7 @@ class DeviceVar
                 cudaFree(m_data);
             m_data   = o.m_data;
             o.m_data = nullptr;
+            details::bump_device_allocation_epoch();
         }
         return *this;
     }
@@ -168,14 +613,19 @@ class DeviceVector
     void resize(size_t n, cudaStream_t s = default_stream())
     {
         size_t old = m_size;
-        reserve(n, s);
+        ensure_capacity_for_resize(n, true, s);
         // muda parity: value-initialize the newly expanded portion
-        // (zero for trivially-constructible types, T{} otherwise)
+        // (zero for trivially-constructible types, T::Zero() for Eigen matrices/
+        // vectors whose default constructor leaves storage uninitialized, T{} otherwise)
         if(n > old)
         {
             if constexpr(std::is_trivially_constructible_v<T>)
             {
                 CUDA_TOOL_CHECK(cudaMemsetAsync(m_data + old, 0, (n - old) * sizeof(T), s));
+            }
+            else if constexpr(details::has_static_zero<T>::value)
+            {
+                fill(subview(old, n - old), T{T::Zero()}, s);
             }
             else
             {
@@ -189,7 +639,7 @@ class DeviceVector
     void resize(size_t n, const T& init, cudaStream_t s = default_stream())
     {
         size_t old = m_size;
-        reserve(n, s);
+        ensure_capacity_for_resize(n, true, s);
         m_size = n;
         if(n > old)
             fill(subview(old, n - old), init, s);
@@ -244,14 +694,24 @@ class DeviceVector
         reallocate(amortized_capacity(required), false, s);
     }
     void clear() { m_size = 0; }
-    void release()
+    // Release onto an explicit live stream owned by the caller.
+    void release(cudaStream_t s)
     {
         if(m_data)
-            cudaFree(m_data);
-        m_data     = nullptr;
-        m_size     = 0;
-        m_capacity = 0;
+        {
+            details::device_buffer_pool().deallocate(m_data, m_alloc_bytes, m_device, s);
+            details::bump_device_allocation_epoch();
+        }
+        m_data        = nullptr;
+        m_size        = 0;
+        m_capacity    = 0;
+        m_alloc_bytes = 0;
+        m_device      = -1;
     }
+    // Never cache raw cudaStream_t handles across calls: side streams may be
+    // destroyed via cudaStreamDestroy before ~DeviceVector() runs, and passing
+    // a freed CUstream_st* to the CUDA driver causes an access violation.
+    void release() { release(default_stream()); }
 
     // views
     BufferView<T> view(size_t offset = 0, size_t count = ~0ull)
@@ -298,14 +758,18 @@ class DeviceVector
     // copies
     void copy_from(const DeviceVector& o, cudaStream_t s = default_stream())
     {
-        resize(o.m_size, s);
+        if(this == &o)
+            return;
+        ensure_capacity_for_resize(o.m_size, false, s);
+        m_size = o.m_size;
         if(o.m_size)
             CUDA_TOOL_CHECK(cudaMemcpyAsync(
                 m_data, o.m_data, m_size * sizeof(T), cudaMemcpyDeviceToDevice, s));
     }
     void copy_from(CBufferView<T> o, cudaStream_t s = default_stream())
     {
-        resize(o.size(), s);
+        ensure_capacity_for_resize(o.size(), false, s);
+        m_size = o.size();
         if(o.size())
             CUDA_TOOL_CHECK(cudaMemcpyAsync(
                 m_data, o.data(), o.size() * sizeof(T), cudaMemcpyDeviceToDevice, s));
@@ -316,7 +780,8 @@ class DeviceVector
     }
     void copy_from(const T* host, size_t n, cudaStream_t s = default_stream())
     {
-        resize(n, s);
+        ensure_capacity_for_resize(n, false, s);
+        m_size = n;
         if(n)
             CUDA_TOOL_CHECK(cudaMemcpyAsync(m_data, host, n * sizeof(T), cudaMemcpyHostToDevice, s));
     }
@@ -342,6 +807,16 @@ class DeviceVector
     }
 
   private:
+    void ensure_capacity_for_resize(size_t n, bool preserve, cudaStream_t s)
+    {
+        if(n <= m_capacity)
+            return;
+        // First allocation matches the requested size to avoid over-allocating
+        // static buffers; subsequent growth amortizes reallocations geometrically.
+        const size_t target = m_capacity == 0 ? n : amortized_capacity(n);
+        reallocate(target, preserve, s);
+    }
+
     static size_t amortized_capacity(size_t required)
     {
         if(required == 0)
@@ -358,36 +833,268 @@ class DeviceVector
         if(capacity > std::numeric_limits<size_t>::max() / sizeof(T))
             throw std::length_error{"DeviceVector allocation size overflow"};
 
-        T* p = nullptr;
+        T*     p           = nullptr;
+        size_t alloc_bytes = 0;
+        int    device      = -1;
         if(capacity > 0)
-            CUDA_TOOL_CHECK(cudaMalloc(&p, capacity * sizeof(T)));
+            p = static_cast<T*>(details::device_buffer_pool().allocate(
+                capacity * sizeof(T), alloc_bytes, device));
         if(preserve && m_data && m_size)
             CUDA_TOOL_CHECK(cudaMemcpyAsync(
                 p, m_data, m_size * sizeof(T), cudaMemcpyDeviceToDevice, s));
         if(m_data)
-            CUDA_TOOL_CHECK(cudaFree(m_data));
-        m_data     = p;
-        m_capacity = capacity;
+            details::device_buffer_pool().deallocate(m_data, m_alloc_bytes, m_device, s);
+        m_data        = p;
+        m_capacity    = capacity;
+        m_alloc_bytes = alloc_bytes;
+        m_device      = device;
+        details::bump_device_allocation_epoch();
     }
 
     void move_from(DeviceVector&& o)
     {
-        m_data       = o.m_data;
-        m_size       = o.m_size;
-        m_capacity   = o.m_capacity;
-        o.m_data     = nullptr;
-        o.m_size     = 0;
-        o.m_capacity = 0;
+        m_data          = o.m_data;
+        m_size          = o.m_size;
+        m_capacity      = o.m_capacity;
+        m_alloc_bytes   = o.m_alloc_bytes;
+        m_device        = o.m_device;
+        o.m_data        = nullptr;
+        o.m_size        = 0;
+        o.m_capacity    = 0;
+        o.m_alloc_bytes = 0;
+        o.m_device      = -1;
+        details::bump_device_allocation_epoch();
     }
 
-    T*     m_data     = nullptr;
-    size_t m_size     = 0;
-    size_t m_capacity = 0;
+    T*     m_data        = nullptr;
+    size_t m_size        = 0;
+    size_t m_capacity    = 0;
+    size_t m_alloc_bytes = 0;
+    int    m_device      = -1;
 };
 
 // muda used DeviceBuffer as a fixed-size array; map it to the same implementation.
 template <typename T>
 using DeviceBuffer = DeviceVector<T>;
+
+// Page-locked host array for small device-to-host read-backs. A copy into it
+// does not block the host (a copy into pageable memory waits for the stream),
+// so several read-backs can be enqueued and then waited for with one stream
+// synchronization before the host reads the elements.
+template <typename T>
+class PinnedHostBuffer
+{
+  public:
+    PinnedHostBuffer() = default;
+    ~PinnedHostBuffer() { release(); }
+    PinnedHostBuffer(const PinnedHostBuffer&)            = delete;
+    PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+
+    // Grows only; the contents are not preserved when the buffer grows.
+    void resize_discard(size_t n)
+    {
+        if(n > m_capacity)
+        {
+            release();
+            CUDA_TOOL_CHECK(cudaMallocHost(reinterpret_cast<void**>(&m_data),
+                                           n * sizeof(T)));
+            m_capacity = n;
+        }
+        m_size = n;
+    }
+    void release()
+    {
+        if(m_data)
+            cudaFreeHost(m_data);
+        m_data     = nullptr;
+        m_size     = 0;
+        m_capacity = 0;
+    }
+
+    size_t   size() const noexcept { return m_size; }
+    T*       data() noexcept { return m_data; }
+    const T* data() const noexcept { return m_data; }
+    T&       operator[](size_t i) noexcept { return m_data[i]; }
+    const T& operator[](size_t i) const noexcept { return m_data[i]; }
+
+    // Enqueue the copy of `src` into elements [offset, offset + src.size())
+    // on `s` without waiting for it.
+    void copy_from(size_t offset, CBufferView<T> src, cudaStream_t s = default_stream())
+    {
+        if(offset + src.size() > m_size)
+            throw std::length_error{"PinnedHostBuffer::copy_from: out of range"};
+        if(src.size())
+            CUDA_TOOL_CHECK(cudaMemcpyAsync(
+                m_data + offset, src.data(), src.size() * sizeof(T), cudaMemcpyDeviceToHost, s));
+    }
+    // Enqueue the copy of `src` into the first src.size() elements.
+    void copy_from(CBufferView<T> src, cudaStream_t s = default_stream())
+    {
+        copy_from(0, src, s);
+    }
+
+  private:
+    T*     m_data     = nullptr;
+    size_t m_size     = 0;
+    size_t m_capacity = 0;
+};
+
+namespace details
+{
+    // -1: not decided yet (see mapped_readbacks()); 0: copy path; 1: mapped
+    inline std::atomic<int> mapped_readbacks{-1};
+}  // namespace details
+
+// Whether a ReadbackBuffer may use mapped host memory: the current device
+// can map page-locked host memory (cudaDevAttrCanMapHostMemory) into the
+// unified address space (cudaDevAttrUnifiedAddressing). Decided once per
+// process, at the first call.
+inline bool mapped_readbacks()
+{
+    int mode = details::mapped_readbacks.load(std::memory_order_relaxed);
+    if(mode < 0)
+    {
+        int device = 0, can_map = 0, unified = 0;
+        CUDA_TOOL_CHECK(cudaGetDevice(&device));
+        CUDA_TOOL_CHECK(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device));
+        CUDA_TOOL_CHECK(cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device));
+        mode = (can_map && unified) ? 1 : 0;
+        details::mapped_readbacks.store(mode, std::memory_order_relaxed);
+    }
+    return mode == 1;
+}
+
+enum class ReadbackPath
+{
+    Auto,  // mapped host memory when mapped_readbacks(), else the copy path
+    Copy   // always the copy path (tests compare it with the mapped one)
+};
+
+// Small values a kernel or a CUB call stores for the host: counts, a TOI, an
+// energy total. The producer stores through device_data(); enqueue_copy(s)
+// follows it on its stream s, and the host reads data() after synchronizing
+// s. On the mapped path device_data() is the device address of page-locked
+// host memory allocated with cudaHostAlloc(cudaHostAllocMapped) (cached, not
+// write-combined, so host reads are fast): the producer's own stores land in
+// host memory, so no copy follows the producer (a device-to-host copy after
+// a kernel waits for the copy engine to take over from the kernel, a few
+// microseconds on the critical path when the host leads). enqueue_copy() then
+// enqueues nothing, and the stream synchronization makes the stores visible:
+// the host never polls. On the copy path (a device without mapped host
+// memory, or ReadbackPath::Copy) device_data() is
+// device memory and enqueue_copy() enqueues the device-to-host copy into a
+// page-locked host array, as PinnedHostBuffer::copy_from does. Both paths
+// read back the bytes the producer stored.
+//
+// A host value goes into a read-back slot through store_value() (a
+// host-to-device copy into mapped host memory would be undefined behaviour),
+// and a device array through copy_from().
+template <typename T>
+class ReadbackBuffer
+{
+  public:
+    explicit ReadbackBuffer(ReadbackPath path = ReadbackPath::Auto)
+        : m_path(path)
+    {
+    }
+    ~ReadbackBuffer() { release(); }
+    ReadbackBuffer(const ReadbackBuffer&)            = delete;
+    ReadbackBuffer& operator=(const ReadbackBuffer&) = delete;
+
+    // Grows only; the contents are not preserved when the buffer grows.
+    void resize_discard(size_t n)
+    {
+        if(n > m_capacity)
+        {
+            release();
+            m_mapped = m_path == ReadbackPath::Auto && mapped_readbacks();
+            if(m_mapped)
+            {
+                CUDA_TOOL_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&m_host),
+                                              n * sizeof(T),
+                                              cudaHostAllocMapped));
+                CUDA_TOOL_CHECK(cudaHostGetDevicePointer(
+                    reinterpret_cast<void**>(&m_device), m_host, 0));
+            }
+            else
+            {
+                CUDA_TOOL_CHECK(cudaMallocHost(reinterpret_cast<void**>(&m_host),
+                                               n * sizeof(T)));
+                CUDA_TOOL_CHECK(cudaMalloc(reinterpret_cast<void**>(&m_device),
+                                           n * sizeof(T)));
+            }
+            m_capacity = n;
+            // work recorded with the device address must not outlive it
+            details::bump_device_allocation_epoch();
+        }
+        m_size = n;
+    }
+    void release()
+    {
+        if(m_host)
+        {
+            cudaFreeHost(m_host);
+            if(!m_mapped)
+                cudaFree(m_device);
+            details::bump_device_allocation_epoch();
+        }
+        m_host     = nullptr;
+        m_device   = nullptr;
+        m_size     = 0;
+        m_capacity = 0;
+    }
+
+    bool   mapped() const noexcept { return m_mapped; }
+    size_t size() const noexcept { return m_size; }
+    // where the producer stores (device-accessible)
+    T* device_data() noexcept { return m_device; }
+    // the host values: valid after enqueue_copy(s) and a synchronization of s
+    T*       data() noexcept { return m_host; }
+    const T* data() const noexcept { return m_host; }
+    T&       operator[](size_t i) noexcept { return m_host[i]; }
+    const T& operator[](size_t i) const noexcept { return m_host[i]; }
+
+    // Follows the producer on its stream `s`: the copy path enqueues the
+    // device-to-host copy of every element, the mapped path nothing.
+    void enqueue_copy(cudaStream_t s = default_stream())
+    {
+        if(!m_mapped && m_size)
+            CUDA_TOOL_CHECK(cudaMemcpyAsync(
+                m_host, m_device, m_size * sizeof(T), cudaMemcpyDeviceToHost, s));
+    }
+    // Instead of enqueue_copy(): enqueue the copy of `src` (device memory
+    // another producer wrote) into the host elements [offset, offset +
+    // src.size()) on `s`.
+    void copy_from(size_t offset, CBufferView<T> src, cudaStream_t s = default_stream())
+    {
+        if(offset + src.size() > m_size)
+            throw std::length_error{"ReadbackBuffer::copy_from: out of range"};
+        if(src.size())
+            CUDA_TOOL_CHECK(cudaMemcpyAsync(
+                m_host + offset, src.data(), src.size() * sizeof(T), cudaMemcpyDeviceToHost, s));
+    }
+
+  private:
+    ReadbackPath m_path;
+    bool         m_mapped   = false;
+    T*           m_host     = nullptr;
+    T*           m_device   = nullptr;
+    size_t       m_size     = 0;
+    size_t       m_capacity = 0;
+};
+
+// Stores the host value `value` at `dst` on `s` without a kernel: `dst` is
+// device memory or a ReadbackBuffer's device_data(), which may be mapped
+// host memory. With mapped read-backs the copy's direction is inferred from
+// the address (UVA): a host-to-device copy into host memory is undefined
+// behaviour. A host destination is written before the call returns, so no
+// work pending on `s` may still write it.
+template <typename T>
+void store_value(T* dst, const T& value, cudaStream_t s = default_stream())
+{
+    CUDA_TOOL_CHECK(cudaMemcpyAsync(
+        dst, &value, sizeof(T), mapped_readbacks() ? cudaMemcpyDefault : cudaMemcpyHostToDevice, s));
+}
 
 // 2D / 3D dense buffers -----------------------------------------------------
 template <typename T>
@@ -407,8 +1114,16 @@ class DeviceBuffer2D
         m_extent = e;
         m_buf.resize(e.count(), s);
     }
-    void clear() { m_buf.clear(); }
-    void release() { m_buf.release(); }
+    void clear()
+    {
+        m_buf.clear();
+        m_extent = Extent2D{};
+    }
+    void release()
+    {
+        m_buf.release();
+        m_extent = Extent2D{};
+    }
     void fill(const T& v, cudaStream_t s = default_stream())
     {
         m_buf.fill(v, s);
